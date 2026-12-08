@@ -10,7 +10,7 @@ fn env(key: &str) -> Option<String> {
 }
 
 #[test]
-fn signs_entry_jar_with_softHSM() {
+fn signs_entry_jar_with_soft_hsm() {
     let (Some(module), Some(token), Some(pin), Some(key_label), Some(cert), Some(jarsigner)) = (
         env("APKSIGNER_RS_SOFTHSM_MODULE"),
         env("APKSIGNER_RS_SOFTHSM_TOKEN"),
