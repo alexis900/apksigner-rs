@@ -78,20 +78,20 @@ pub fn verify_apk_signature_bytes(bytes: &[u8]) -> Result<NativeSignature, Signa
     let digest = content_digest(bytes, block_start, cd_offset, eocd)?;
     let mut signer_sha256 = None;
     let mut schemes = Vec::new();
-    let mut signers = 0usize;
+    let mut multiple_signers = false;
     if let Some(value) = v2 {
         let info = verify_v2(value, &digest)?;
         signer_sha256 = Some(info.signer_sha256);
-        signers += info.signers;
+        multiple_signers |= info.signers > 1;
         schemes.push("v2".to_owned());
     }
     if let Some(value) = v3 {
         let info = verify_v3(value, &digest)?;
         signer_sha256 = Some(info.signer_sha256);
-        signers += info.signers;
+        multiple_signers |= info.signers > 1;
         schemes.push("v3".to_owned());
     }
-    if signers > 1 {
+    if multiple_signers {
         return Err(SignatureError::Invalid(
             "APK has multiple signers".to_owned(),
         ));
