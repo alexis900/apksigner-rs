@@ -59,3 +59,40 @@ fn signed_jar_verifies_with_jarsigner_and_keytool() {
     assert!(stdout.contains("Certificate #1"), "{stdout}");
     assert!(stdout.contains("SHA256:"), "{stdout}");
 }
+
+#[test]
+fn pkcs12_identity_signs_jar_in_rust() {
+    let Some(p12) = env("APKSIGNER_RS_TEST_P12") else {
+        eprintln!("skipping: PKCS#12 env is not set");
+        return;
+    };
+    let password = env("APKSIGNER_RS_TEST_P12_PASS").unwrap_or_default();
+    let Some(jarsigner) = env("APKSIGNER_RS_JARSIGNER") else {
+        eprintln!("skipping: jarsigner env is not set");
+        return;
+    };
+    let identity =
+        apksigner_rs::pkcs12::load_pkcs12(&std::fs::read(p12).unwrap(), &password).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let jar = dir.path().join("entry.jar");
+    sign_jar_v1(
+        "entry.json",
+        b"{\"timestamp\":1}",
+        &identity.key_pem(),
+        &identity.cert_pem(),
+        "pkcs12",
+        &jar,
+    )
+    .unwrap();
+    let output = std::process::Command::new(jarsigner)
+        .args(["-verify"])
+        .arg(&jar)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

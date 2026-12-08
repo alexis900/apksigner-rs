@@ -44,7 +44,8 @@ APKSIGNER_RS_TEST_APK=/path/to/app.apk cargo test
 - JAR v1 signing (`entry.jar`) with PKCS#8 PEM + certificate: implemented.
 - APK v2/v3 signing with PKCS#8 PEM + certificate: implemented.
 - APK v1 (JAR) signing for all entries plus v2/v3 combined: implemented.
-- ECDSA/DSA verification and PKCS#12/HSM keys: pending.
+- PKCS#12 loading (PBES2/PBKDF2/AES) and PEM conversion: implemented.
+- ECDSA/DSA verification and HSM keys: pending.
 - Part of the effort to remove non-Rust runtime dependencies from
   [fdroidserver-rs](https://github.com/alexis900/fdroidserver-rs).
 

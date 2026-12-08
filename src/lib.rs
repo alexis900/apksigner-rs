@@ -5,6 +5,7 @@
 //! the ZIP entries, central directory and EOCD.
 
 pub mod jar;
+pub mod pkcs12;
 pub mod sign;
 
 use std::path::Path;
