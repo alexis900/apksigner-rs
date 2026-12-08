@@ -8,8 +8,13 @@ description = "Native APK Signature Scheme v2/v3 verification in Rust"
 repository = "https://github.com/alexis900/apksigner-rs"
 
 [dependencies]
+base64 = { version = "0.22", features = ["alloc"] }
+cms = { version = "0.2.3", features = ["builder", "rsa", "sha2", "std"] }
+der = "0.7"
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 thiserror = "2.0.21"
+x509-cert = "0.2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [lints.rust]
 unsafe_code = "forbid"

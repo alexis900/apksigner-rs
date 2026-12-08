@@ -4,6 +4,8 @@
 //! verifies the signer signature and recomputes the chunked content digest over
 //! the ZIP entries, central directory and EOCD.
 
+pub mod jar;
+
 use std::path::Path;
 
 use rsa::pkcs1v15::Pkcs1v15Sign;
