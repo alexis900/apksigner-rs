@@ -33,13 +33,48 @@ pub enum SignError {
     Zip(#[from] zip::result::ZipError),
 }
 
-/// Signs an APK with APK Signature Scheme v2 and v3.
+/// Signs an APK with APK Signature Scheme v2 and v3, replacing v1 signatures.
 pub fn sign_apk_v2_v3(
     input: &Path,
     output: &Path,
     key_pem: &str,
     cert_pem: &str,
     min_sdk: u32,
+) -> Result<(), SignError> {
+    sign_apk_internal(input, output, key_pem, cert_pem, min_sdk, true)
+}
+
+/// Signs an APK with v1 (JAR), v2 and v3.
+pub fn sign_apk_v1_v2_v3(
+    input: &Path,
+    output: &Path,
+    key_pem: &str,
+    cert_pem: &str,
+    alias: &str,
+    min_sdk: u32,
+) -> Result<(), SignError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp = std::env::temp_dir().join(format!(
+        "apksigner-rs-v1-{}-{nanos}.apk",
+        std::process::id()
+    ));
+    crate::jar::sign_apk_v1(input, &temp, key_pem, cert_pem, alias)
+        .map_err(|error| SignError::Key(error.to_string()))?;
+    let result = sign_apk_internal(&temp, output, key_pem, cert_pem, min_sdk, false);
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
+fn sign_apk_internal(
+    input: &Path,
+    output: &Path,
+    key_pem: &str,
+    cert_pem: &str,
+    min_sdk: u32,
+    strip_v1: bool,
 ) -> Result<(), SignError> {
     let key =
         PrivateKey::from_pkcs8_pem(key_pem).map_err(|error| SignError::Key(error.to_string()))?;
@@ -50,7 +85,12 @@ pub fn sign_apk_v2_v3(
         .map_err(|error| SignError::Key(error.to_string()))?
         .as_bytes()
         .to_vec();
-    let unsigned = strip_v1_signatures(&std::fs::read(input)?)?;
+    let input_bytes = std::fs::read(input)?;
+    let unsigned = if strip_v1 {
+        strip_v1_signatures(&input_bytes)?
+    } else {
+        input_bytes
+    };
     let (cd_offset, eocd_offset) = zip_offsets(&unsigned)?;
 
     let entries = &unsigned[..cd_offset];

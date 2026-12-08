@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use apksigner_rs::sign::sign_apk_v2_v3;
+use apksigner_rs::sign::sign_apk_v1_v2_v3;
 use apksigner_rs::verify_apk_signature;
 
 fn env(key: &str) -> Option<String> {
@@ -22,11 +22,12 @@ fn signed_apk_verifies_with_apksigner_and_native_verifier() {
     };
     let dir = tempfile::tempdir().unwrap();
     let signed = dir.path().join("signed.apk");
-    sign_apk_v2_v3(
+    sign_apk_v1_v2_v3(
         &PathBuf::from(&apk),
         &signed,
         &std::fs::read_to_string(key).unwrap(),
         &std::fs::read_to_string(cert).unwrap(),
+        "v1test",
         26,
     )
     .unwrap();
@@ -52,6 +53,19 @@ fn signed_apk_verifies_with_apksigner_and_native_verifier() {
         "{text}"
     );
 
+    if let Some(jarsigner) = env("APKSIGNER_RS_JARSIGNER") {
+        let output = std::process::Command::new(jarsigner)
+            .args(["-verify"])
+            .arg(&signed)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let native = verify_apk_signature(&signed).unwrap();
     assert_eq!(native.signer_sha256.len(), 64);
     assert_eq!(native.schemes, vec!["v2".to_owned(), "v3".to_owned()]);

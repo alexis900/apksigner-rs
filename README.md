@@ -16,14 +16,15 @@ Java `apksigner` tool.
 ## Usage
 
 ```rust
-use apksigner_rs::sign::sign_apk_v2_v3;
+use apksigner_rs::sign::sign_apk_v1_v2_v3;
 use apksigner_rs::verify_apk_signature;
 
-sign_apk_v2_v3(
+sign_apk_v1_v2_v3(
     std::path::Path::new("unsigned.apk"),
     std::path::Path::new("signed.apk"),
     &std::fs::read_to_string("key.pem")?,
     &std::fs::read_to_string("cert.pem")?,
+    "alias",
     26,
 )?;
 
@@ -42,7 +43,8 @@ APKSIGNER_RS_TEST_APK=/path/to/app.apk cargo test
 - v2/v3 verification with RSA: implemented.
 - JAR v1 signing (`entry.jar`) with PKCS#8 PEM + certificate: implemented.
 - APK v2/v3 signing with PKCS#8 PEM + certificate: implemented.
-- ECDSA/DSA verification, APK v1 signing and PKCS#12/HSM keys: pending.
+- APK v1 (JAR) signing for all entries plus v2/v3 combined: implemented.
+- ECDSA/DSA verification and PKCS#12/HSM keys: pending.
 - Part of the effort to remove non-Rust runtime dependencies from
   [fdroidserver-rs](https://github.com/alexis900/fdroidserver-rs).
 

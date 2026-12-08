@@ -1,6 +1,6 @@
 //! JAR v1 signing for `entry.jar` without `jarsigner`/`apksigner`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use base64::Engine;
@@ -65,29 +65,97 @@ pub fn sign_jar_v1(
     alias: &str,
     out: &Path,
 ) -> Result<(), JarSignError> {
+    sign_entries_v1(
+        &[(entry_name.to_owned(), entry_bytes.to_vec())],
+        key_pem,
+        cert_pem,
+        alias,
+        out,
+    )
+}
+
+/// Adds JAR v1 signatures to every entry of an existing APK/ZIP.
+pub fn sign_apk_v1(
+    input: &Path,
+    out: &Path,
+    key_pem: &str,
+    cert_pem: &str,
+    alias: &str,
+) -> Result<(), JarSignError> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(input)?)?;
+    let mut entries = Vec::new();
+    for index in 0..archive.len() {
+        let mut item = archive.by_index(index)?;
+        let name = item.name()?.into_owned();
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("META-INF/")
+            && (upper.ends_with(".SF")
+                || upper.ends_with(".RSA")
+                || upper.ends_with(".DSA")
+                || upper.ends_with("MANIFEST.MF"))
+        {
+            continue;
+        }
+        let mut data = Vec::new();
+        item.read_to_end(&mut data)?;
+        entries.push((name, data));
+    }
+    sign_entries_v1(&entries, key_pem, cert_pem, alias, out)
+}
+
+pub fn sign_entries_v1(
+    entries: &[(String, Vec<u8>)],
+    key_pem: &str,
+    cert_pem: &str,
+    alias: &str,
+    out: &Path,
+) -> Result<(), JarSignError> {
     let key = PrivateKey::from_pkcs8_pem(key_pem)
         .map_err(|error| JarSignError::Key(error.to_string()))?;
     let cert = Certificate::from_der(&pem_der(cert_pem, "CERTIFICATE")?)
         .map_err(|error| JarSignError::Key(error.to_string()))?;
 
-    let manifest_entry = format!(
-        "Name: {entry_name}\r\nSHA-256-Digest: {}\r\n\r\n",
-        digest_base64(entry_bytes)
-    );
-    let manifest =
-        format!("Manifest-Version: 1.0\r\nCreated-By: apksigner-rs\r\n\r\n{manifest_entry}");
-    let sf = format!(
-        "Signature-Version: 1.0\r\nCreated-By: apksigner-rs\r\nSHA-256-Digest-Manifest: {}\r\nSHA-256-Digest-Manifest-Main-Attributes: {}\r\n\r\n{manifest_entry}",
-        digest_base64(manifest.as_bytes()),
-        digest_base64(b"Manifest-Version: 1.0\r\nCreated-By: apksigner-rs\r\n\r\n"),
-    );
+    let mut main_attributes = attribute("Manifest-Version", "1.0");
+    main_attributes.push_str(&attribute("Created-By", "apksigner-rs"));
+    main_attributes.push('\r');
+    main_attributes.push('\n');
+    let mut manifest = main_attributes.clone();
+    let mut sf_sections = String::new();
+    for (name, data) in entries {
+        let section = format!(
+            "{}{}\r\n",
+            attribute("Name", name),
+            attribute("SHA-256-Digest", &digest_base64(data))
+        );
+        manifest.push_str(&section);
+        sf_sections.push_str(&attribute("Name", name));
+        sf_sections.push_str(&attribute(
+            "SHA-256-Digest",
+            &digest_base64(section.as_bytes()),
+        ));
+        sf_sections.push_str("\r\n");
+    }
+    let mut sf = attribute("Signature-Version", "1.0");
+    sf.push_str(&attribute("Created-By", "apksigner-rs"));
+    sf.push_str(&attribute(
+        "SHA-256-Digest-Manifest",
+        &digest_base64(manifest.as_bytes()),
+    ));
+    sf.push_str(&attribute(
+        "SHA-256-Digest-Manifest-Main-Attributes",
+        &digest_base64(main_attributes.as_bytes()),
+    ));
+    sf.push('\r');
+    sf.push('\n');
+    sf.push_str(&sf_sections);
+
     let signature = SigningKey::<Sha256>::new(key).sign(sf.as_bytes());
     let pkcs7 = pkcs7(sf.as_bytes(), &cert, signature.to_vec())?;
 
     let file = std::fs::File::create(out)?;
     let mut zip = zip::ZipWriter::new(file);
-    let options =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
     for (name, bytes) in [
         ("META-INF/MANIFEST.MF".to_owned(), manifest.into_bytes()),
         (
@@ -95,13 +163,41 @@ pub fn sign_jar_v1(
             sf.into_bytes(),
         ),
         (format!("META-INF/{}.RSA", alias.to_uppercase()), pkcs7),
-        (entry_name.to_owned(), entry_bytes.to_vec()),
     ] {
         zip.start_file(name, options)?;
         zip.write_all(&bytes)?;
     }
+    for (name, bytes) in entries {
+        zip.start_file(name, options)?;
+        zip.write_all(bytes)?;
+    }
     zip.finish()?;
     Ok(())
+}
+
+fn attribute(name: &str, value: &str) -> String {
+    let mut line = format!("{name}: {value}");
+    let mut out = String::new();
+    let mut first = true;
+    loop {
+        let max = if first { 72 } else { 71 };
+        if line.len() <= max {
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(&line);
+            out.push_str("\r\n");
+            break;
+        }
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(&line[..max]);
+        out.push_str("\r\n");
+        line = line[max..].to_owned();
+        first = false;
+    }
+    out
 }
 
 fn pkcs7(content: &[u8], cert: &Certificate, signature: Vec<u8>) -> Result<Vec<u8>, JarSignError> {
