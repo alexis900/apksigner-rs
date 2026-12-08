@@ -6,6 +6,7 @@
 
 use der::{Decode, Encode};
 
+pub mod hsm;
 pub mod jar;
 pub mod pkcs12;
 pub mod sign;

@@ -12,6 +12,7 @@ aes = "0.8"
 base64 = { version = "0.22", features = ["alloc"] }
 cbc = "0.1"
 cms = { version = "0.2.3", features = ["builder", "rsa", "sha2", "std"] }
+cryptoki = "0.12.1"
 der = "0.7"
 dsa = "0.6"
 hmac = "0.12"

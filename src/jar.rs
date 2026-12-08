@@ -103,6 +103,28 @@ pub fn sign_apk_v1(
     sign_entries_v1(&entries, key_pem, cert_pem, alias, out)
 }
 
+pub trait JarKey {
+    fn cert_der(&self) -> &[u8];
+    fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError>;
+}
+
+struct PemKey {
+    key: PrivateKey,
+    cert_der: Vec<u8>,
+}
+
+impl JarKey for PemKey {
+    fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
+        Ok(SigningKey::<Sha256>::new(self.key.clone())
+            .sign(data)
+            .to_vec())
+    }
+}
+
 pub fn sign_entries_v1(
     entries: &[(String, Vec<u8>)],
     key_pem: &str,
@@ -112,7 +134,32 @@ pub fn sign_entries_v1(
 ) -> Result<(), JarSignError> {
     let key = PrivateKey::from_pkcs8_pem(key_pem)
         .map_err(|error| JarSignError::Key(error.to_string()))?;
-    let cert = Certificate::from_der(&pem_der(cert_pem, "CERTIFICATE")?)
+    let cert_der = pem_der(cert_pem, "CERTIFICATE")?;
+    sign_entries_v1_with_key(entries, &PemKey { key, cert_der }, alias, out)
+}
+
+pub fn sign_jar_v1_with_key(
+    entry_name: &str,
+    entry_bytes: &[u8],
+    key: &dyn JarKey,
+    alias: &str,
+    out: &Path,
+) -> Result<(), JarSignError> {
+    sign_entries_v1_with_key(
+        &[(entry_name.to_owned(), entry_bytes.to_vec())],
+        key,
+        alias,
+        out,
+    )
+}
+
+pub fn sign_entries_v1_with_key(
+    entries: &[(String, Vec<u8>)],
+    key: &dyn JarKey,
+    alias: &str,
+    out: &Path,
+) -> Result<(), JarSignError> {
+    let cert = Certificate::from_der(key.cert_der())
         .map_err(|error| JarSignError::Key(error.to_string()))?;
 
     let mut main_attributes = attribute("Manifest-Version", "1.0");
@@ -149,8 +196,8 @@ pub fn sign_entries_v1(
     sf.push('\n');
     sf.push_str(&sf_sections);
 
-    let signature = SigningKey::<Sha256>::new(key).sign(sf.as_bytes());
-    let pkcs7 = pkcs7(sf.as_bytes(), &cert, signature.to_vec())?;
+    let signature = key.sign_sha256(sf.as_bytes())?;
+    let pkcs7 = pkcs7(sf.as_bytes(), &cert, signature)?;
 
     let file = std::fs::File::create(out)?;
     let mut zip = zip::ZipWriter::new(file);
