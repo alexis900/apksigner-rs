@@ -4,6 +4,8 @@
 //! verifies the signer signature and recomputes the chunked content digest over
 //! the ZIP entries, central directory and EOCD.
 
+use der::{Decode, Encode};
+
 pub mod jar;
 pub mod pkcs12;
 pub mod sign;
@@ -237,39 +239,105 @@ fn verify_signature(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), SignatureError> {
-    let key = PublicKey::from_public_key_der(public_key)
-        .map_err(|error| SignatureError::Invalid(error.to_string()))?;
     match algorithm {
-        0x0103 => key
+        0x0103 => rsa_key(public_key)?
             .verify(
                 Pkcs1v15Sign::new::<Sha256>(),
                 &Sha256::digest(message),
                 signature,
             )
             .map_err(|error| SignatureError::Invalid(error.to_string())),
-        0x0104 => key
+        0x0104 => rsa_key(public_key)?
             .verify(
                 Pkcs1v15Sign::new::<Sha512>(),
                 &Sha512::digest(message),
                 signature,
             )
             .map_err(|error| SignatureError::Invalid(error.to_string())),
-        0x0101 => VerifyingKey::<Sha256>::new(key)
+        0x0101 => VerifyingKey::<Sha256>::new(rsa_key(public_key)?)
             .verify(
                 message,
                 &rsa::pss::Signature::try_from(signature)
                     .map_err(|error| SignatureError::Invalid(error.to_string()))?,
             )
             .map_err(|error| SignatureError::Invalid(error.to_string())),
-        0x0102 => VerifyingKey::<Sha512>::new(key)
+        0x0102 => VerifyingKey::<Sha512>::new(rsa_key(public_key)?)
             .verify(
                 message,
                 &rsa::pss::Signature::try_from(signature)
                     .map_err(|error| SignatureError::Invalid(error.to_string()))?,
             )
             .map_err(|error| SignatureError::Invalid(error.to_string())),
+        0x0201 | 0x0202 => verify_ecdsa(algorithm, public_key, message, signature),
+        0x0301 => verify_dsa(public_key, message, signature),
         other => Err(SignatureError::Unsupported(other)),
     }
+}
+
+fn rsa_key(public_key: &[u8]) -> Result<PublicKey, SignatureError> {
+    PublicKey::from_public_key_der(public_key)
+        .map_err(|error| SignatureError::Invalid(error.to_string()))
+}
+
+fn verify_ecdsa(
+    algorithm: u32,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), SignatureError> {
+    use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+    let prehash = if algorithm == 0x0202 {
+        Sha512::digest(message).to_vec()
+    } else {
+        Sha256::digest(message).to_vec()
+    };
+    if let Ok(key) =
+        <p256::ecdsa::VerifyingKey as p256::pkcs8::DecodePublicKey>::from_public_key_der(public_key)
+    {
+        let signature = p256::ecdsa::Signature::from_der(signature)
+            .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+        return key
+            .verify_prehash(&prehash, &signature)
+            .map_err(|error| SignatureError::Invalid(error.to_string()));
+    }
+    if let Ok(key) =
+        <p384::ecdsa::VerifyingKey as p384::pkcs8::DecodePublicKey>::from_public_key_der(public_key)
+    {
+        let signature = p384::ecdsa::Signature::from_der(signature)
+            .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+        return key
+            .verify_prehash(&prehash, &signature)
+            .map_err(|error| SignatureError::Invalid(error.to_string()));
+    }
+    Err(SignatureError::Invalid(
+        "unsupported ECDSA public key".to_owned(),
+    ))
+}
+
+fn verify_dsa(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), SignatureError> {
+    use dsa::signature::hazmat::PrehashVerifier;
+    let spki = x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(public_key)
+        .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+    let parameters = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .ok_or_else(|| SignatureError::Invalid("missing DSA parameters".to_owned()))?;
+    let components = dsa::Components::from_der(
+        &parameters
+            .to_der()
+            .map_err(|error| SignatureError::Invalid(error.to_string()))?,
+    )
+    .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+    let y = der::asn1::UintRef::from_der(spki.subject_public_key.raw_bytes())
+        .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+    let y = dsa::BigUint::from_bytes_be(y.as_bytes());
+    let key = dsa::VerifyingKey::from_components(components, y)
+        .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+    let signature = dsa::Signature::from_der(signature)
+        .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+    key.verify_prehash(&Sha256::digest(message), &signature)
+        .map_err(|error| SignatureError::Invalid(error.to_string()))
 }
 
 struct ContentDigest {
