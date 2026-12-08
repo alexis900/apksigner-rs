@@ -75,10 +75,12 @@ pub fn load_pkcs12(bytes: &[u8], password: &str) -> Result<Pkcs12Identity, Pkcs1
     })
 }
 
+type KeyAndCert = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 fn parse_authenticated_safe(
     content: &ContentInfo,
     password: &str,
-) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), Pkcs12Error> {
+) -> Result<KeyAndCert, Pkcs12Error> {
     let mut key = None;
     let mut certificate = None;
     let _ = password;

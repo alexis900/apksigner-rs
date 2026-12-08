@@ -124,7 +124,7 @@ fn strip_v1_signatures(bytes: &[u8]) -> Result<Vec<u8>, SignError> {
         .compression_method(zip::CompressionMethod::Deflated);
     for index in 0..archive.len() {
         let mut item = archive.by_index(index)?;
-        let name = item.name()?.to_owned();
+        let name = item.name()?.into_owned();
         let upper = name.to_ascii_uppercase();
         if upper.starts_with("META-INF/")
             && (upper.ends_with(".SF")
