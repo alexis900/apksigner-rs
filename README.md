@@ -1,0 +1,40 @@
+# apksigner-rs
+
+Native APK Signature Scheme v2/v3 verification in Rust. It does not execute the
+Java `apksigner` tool.
+
+## What it does
+
+- Parses the APK Signing Block.
+- Verifies the signer signature with RSA PKCS#1 v1.5 or RSA-PSS (SHA-256/SHA-512).
+- Recomputes the chunked APK content digest over ZIP entries, central directory
+  and EOCD.
+- Returns the signer certificate SHA-256 and the schemes present (`v2`, `v3`).
+- Rejects tampered APKs, missing v2/v3 blocks, multiple signers and malformed
+  length fields.
+
+## Usage
+
+```rust
+use apksigner_rs::verify_apk_signature;
+
+let result = verify_apk_signature(std::path::Path::new("app.apk"))?;
+println!("{} {:?}", result.signer_sha256, result.schemes);
+```
+
+## Tests
+
+```sh
+APKSIGNER_RS_TEST_APK=/path/to/app.apk cargo test
+```
+
+## Status
+
+- v2/v3 verification with RSA: implemented.
+- ECDSA/DSA verification, APK signing, JAR signing and PKCS#12/HSM keys: pending.
+- Part of the effort to remove non-Rust runtime dependencies from
+  [fdroidserver-rs](https://github.com/alexis900/fdroidserver-rs).
+
+## License
+
+MIT.
