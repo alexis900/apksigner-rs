@@ -1,0 +1,288 @@
+//! APK v2/v3 signing with RSA PKCS#1 v1.5 / SHA-256.
+//!
+//! The signer rewrites the ZIP without inherited v1 signature files, computes
+//! the content digest, builds v2 and v3 signers and inserts the APK Signing
+//! Block before the central directory.
+
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+
+use base64::Engine;
+use rsa::PrivateKey;
+use rsa::pkcs1v15::SigningKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
+use rsa::sha2::{Digest, Sha256};
+use rsa::signature::{SignatureEncoding, Signer};
+use thiserror::Error;
+
+const V2_BLOCK_ID: u32 = 0x7109_871a;
+const V3_BLOCK_ID: u32 = 0xf053_68c0;
+const SIG_ALG_RSA_SHA256: u32 = 0x0103;
+const CHUNK_SIZE: usize = 1024 * 1024;
+const MAGIC: &[u8; 16] = b"APK Sig Block 42";
+
+#[derive(Debug, Error)]
+pub enum SignError {
+    #[error("invalid key or certificate: {0}")]
+    Key(String),
+    #[error("invalid APK: {0}")]
+    Invalid(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ZIP error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+}
+
+/// Signs an APK with APK Signature Scheme v2 and v3.
+pub fn sign_apk_v2_v3(
+    input: &Path,
+    output: &Path,
+    key_pem: &str,
+    cert_pem: &str,
+    min_sdk: u32,
+) -> Result<(), SignError> {
+    let key =
+        PrivateKey::from_pkcs8_pem(key_pem).map_err(|error| SignError::Key(error.to_string()))?;
+    let cert = pem_der(cert_pem, "CERTIFICATE")?;
+    let public_key = key
+        .to_public_key()
+        .to_public_key_der()
+        .map_err(|error| SignError::Key(error.to_string()))?
+        .as_bytes()
+        .to_vec();
+    let unsigned = strip_v1_signatures(&std::fs::read(input)?)?;
+    let (cd_offset, eocd_offset) = zip_offsets(&unsigned)?;
+
+    let entries = &unsigned[..cd_offset];
+    let central_directory = &unsigned[cd_offset..eocd_offset];
+    let mut signed_eocd = unsigned[eocd_offset..].to_vec();
+    signed_eocd[16..20].copy_from_slice(&(cd_offset as u32).to_le_bytes());
+    let digest = chunked_digest(&[entries, central_directory, &signed_eocd]);
+
+    let signing = SigningKey::<Sha256>::new(key);
+    let v2 = v2_value(&signing, &cert, &public_key, &digest)?;
+    let v3 = v3_value(&signing, &cert, &public_key, &digest, min_sdk)?;
+    let pairs = [pair(V2_BLOCK_ID, &v2), pair(V3_BLOCK_ID, &v3)].concat();
+    let block = signing_block(&pairs);
+
+    let mut out = Vec::with_capacity(unsigned.len() + block.len());
+    out.extend_from_slice(entries);
+    out.extend_from_slice(&block);
+    out.extend_from_slice(central_directory);
+    let mut final_eocd = signed_eocd;
+    final_eocd[16..20].copy_from_slice(&((cd_offset + block.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&final_eocd);
+    std::fs::write(output, out)?;
+    Ok(())
+}
+
+fn strip_v1_signatures(bytes: &[u8]) -> Result<Vec<u8>, SignError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let output = Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(output);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for index in 0..archive.len() {
+        let mut item = archive.by_index(index)?;
+        let name = item.name()?.to_owned();
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("META-INF/")
+            && (upper.ends_with(".SF")
+                || upper.ends_with(".RSA")
+                || upper.ends_with(".DSA")
+                || upper.ends_with("MANIFEST.MF"))
+        {
+            continue;
+        }
+        zip.start_file(name, options)?;
+        let mut data = Vec::new();
+        item.read_to_end(&mut data)?;
+        zip.write_all(&data)?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
+fn zip_offsets(bytes: &[u8]) -> Result<(usize, usize), SignError> {
+    let start = bytes.len().saturating_sub(65_557);
+    for index in (start..bytes.len().saturating_sub(21)).rev() {
+        if bytes[index..index + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let cd_size = u32_at(bytes, index + 12)? as usize;
+            let cd_offset = u32_at(bytes, index + 16)? as usize;
+            if cd_offset.checked_add(cd_size) != Some(index) {
+                return Err(SignError::Invalid(
+                    "central directory does not end at EOCD".to_owned(),
+                ));
+            }
+            return Ok((cd_offset, index));
+        }
+    }
+    Err(SignError::Invalid("EOCD not found".to_owned()))
+}
+
+fn v2_value(
+    signing: &SigningKey<Sha256>,
+    cert: &[u8],
+    public_key: &[u8],
+    digest: &[u8],
+) -> Result<Vec<u8>, SignError> {
+    let signed_data = signed_data(cert, digest, None)?;
+    Ok(signers_value(signer_value(
+        signing,
+        &signed_data,
+        public_key,
+        None,
+    )?))
+}
+
+fn v3_value(
+    signing: &SigningKey<Sha256>,
+    cert: &[u8],
+    public_key: &[u8],
+    digest: &[u8],
+    min_sdk: u32,
+) -> Result<Vec<u8>, SignError> {
+    let signed_data = signed_data(cert, digest, Some((min_sdk, i32::MAX as u32)))?;
+    Ok(signers_value(signer_value(
+        signing,
+        &signed_data,
+        public_key,
+        Some((min_sdk, i32::MAX as u32)),
+    )?))
+}
+
+fn signers_value(signer: Vec<u8>) -> Vec<u8> {
+    let mut value = Vec::new();
+    value.extend_from_slice(&(signer.len() as u32).to_le_bytes());
+    value.extend_from_slice(&signer);
+    value
+}
+
+fn signed_data(cert: &[u8], digest: &[u8], sdk: Option<(u32, u32)>) -> Result<Vec<u8>, SignError> {
+    let mut digests = Vec::new();
+    let mut item = Vec::new();
+    item.extend_from_slice(&SIG_ALG_RSA_SHA256.to_le_bytes());
+    item.extend_from_slice(&(digest.len() as u32).to_le_bytes());
+    item.extend_from_slice(digest);
+    digests.extend_from_slice(&(item.len() as u32).to_le_bytes());
+    digests.extend_from_slice(&item);
+
+    let mut certificates = Vec::new();
+    certificates.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+    certificates.extend_from_slice(cert);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&(digests.len() as u32).to_le_bytes());
+    out.extend_from_slice(&digests);
+    out.extend_from_slice(&(certificates.len() as u32).to_le_bytes());
+    out.extend_from_slice(&certificates);
+    if let Some((min, max)) = sdk {
+        out.extend_from_slice(&min.to_le_bytes());
+        out.extend_from_slice(&max.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes()); // additional attributes
+    Ok(out)
+}
+
+fn signer_value(
+    signing: &SigningKey<Sha256>,
+    signed_data: &[u8],
+    public_key: &[u8],
+    sdk: Option<(u32, u32)>,
+) -> Result<Vec<u8>, SignError> {
+    let signature = signing.sign(signed_data);
+    let signature = signature.to_vec();
+    let mut signatures = Vec::new();
+    let mut item = Vec::new();
+    item.extend_from_slice(&SIG_ALG_RSA_SHA256.to_le_bytes());
+    item.extend_from_slice(&(signature.len() as u32).to_le_bytes());
+    item.extend_from_slice(&signature);
+    signatures.extend_from_slice(&(item.len() as u32).to_le_bytes());
+    signatures.extend_from_slice(&item);
+
+    let mut signer = Vec::new();
+    signer.extend_from_slice(&(signed_data.len() as u32).to_le_bytes());
+    signer.extend_from_slice(signed_data);
+    if let Some((min, max)) = sdk {
+        signer.extend_from_slice(&min.to_le_bytes());
+        signer.extend_from_slice(&max.to_le_bytes());
+    }
+    signer.extend_from_slice(&(signatures.len() as u32).to_le_bytes());
+    signer.extend_from_slice(&signatures);
+    signer.extend_from_slice(&(public_key.len() as u32).to_le_bytes());
+    signer.extend_from_slice(public_key);
+
+    let mut value = Vec::new();
+    value.extend_from_slice(&(signer.len() as u32).to_le_bytes());
+    value.extend_from_slice(&signer);
+    Ok(value)
+}
+
+fn pair(id: u32, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&((value.len() as u64 + 4).to_le_bytes()));
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+fn signing_block(pairs: &[u8]) -> Vec<u8> {
+    let size = (pairs.len() + 24) as u64;
+    let mut out = Vec::new();
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(pairs);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(MAGIC);
+    out
+}
+
+fn chunked_digest(sections: &[&[u8]]) -> Vec<u8> {
+    let chunks: Vec<Vec<u8>> = sections
+        .iter()
+        .flat_map(|section| section.chunks(CHUNK_SIZE))
+        .map(|chunk| {
+            let mut hasher = Sha256::new();
+            hasher.update([0xa5]);
+            hasher.update((chunk.len() as u32).to_le_bytes());
+            hasher.update(chunk);
+            hasher.finalize().to_vec()
+        })
+        .collect();
+    let mut digest = Sha256::new();
+    digest.update([0x5a]);
+    digest.update((chunks.len() as u32).to_le_bytes());
+    for chunk in chunks {
+        digest.update(chunk);
+    }
+    digest.finalize().to_vec()
+}
+
+fn pem_der(pem: &str, label: &str) -> Result<Vec<u8>, SignError> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem
+        .find(&begin)
+        .ok_or_else(|| SignError::Key(format!("missing {label} PEM")))?;
+    let rest = &pem[start + begin.len()..];
+    let end = rest
+        .find(&end)
+        .ok_or_else(|| SignError::Key(format!("missing {label} PEM end")))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(rest[..end].split_whitespace().collect::<String>())
+        .map_err(|error| SignError::Key(error.to_string()))
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, SignError> {
+    bytes
+        .get(offset..offset + 4)
+        .map(|value| u32::from_le_bytes(value.try_into().unwrap_or_default()))
+        .ok_or_else(|| SignError::Invalid("truncated APK".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn signing_block_has_magic() {
+        let block = super::signing_block(&super::pair(super::V2_BLOCK_ID, b"x"));
+        assert!(block.ends_with(super::MAGIC));
+    }
+}
