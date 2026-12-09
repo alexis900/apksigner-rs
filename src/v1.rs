@@ -192,7 +192,7 @@ fn digest_name(oid: &str) -> Option<&'static str> {
     match oid {
         "2.16.840.1.101.3.4.2.1" => Some("SHA-256"),
         "2.16.840.1.101.3.4.2.3" => Some("SHA-512"),
-        "1.3.14.3.2.26" => Some("SHA-1"),
+        "1.3.14.3.2.26" => Some("SHA1"),
         _ => None,
     }
 }

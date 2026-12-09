@@ -200,7 +200,7 @@ pub enum JarDigest {
 impl JarDigest {
     fn attribute(self) -> &'static str {
         match self {
-            JarDigest::Sha1 => "SHA-1",
+            JarDigest::Sha1 => "SHA1",
             JarDigest::Sha256 => "SHA-256",
         }
     }

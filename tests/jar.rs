@@ -361,7 +361,7 @@ fn jarsigner_compatible_jar_uses_sha1_and_truncates_the_base_name() {
         &mut manifest,
     )
     .unwrap();
-    assert!(manifest.contains("SHA-1-Digest: "), "{manifest}");
+    assert!(manifest.contains("SHA1-Digest: "), "{manifest}");
     assert!(!manifest.contains("SHA-256-Digest: "), "{manifest}");
 
     let signature = apksigner_rs::v1::verify_apk_v1(&jar).unwrap();
