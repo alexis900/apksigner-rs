@@ -38,6 +38,7 @@ pub enum SignatureError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSignature {
     pub signer_sha256: String,
+    pub signer_certificate: Vec<u8>,
     pub schemes: Vec<String>,
     pub has_multiple_signers: bool,
 }
@@ -83,18 +84,18 @@ pub fn verify_apk_signature_bytes(bytes: &[u8]) -> Result<NativeSignature, Signa
     }
 
     let digest = content_digest(bytes, block_start, cd_offset, eocd)?;
-    let mut signer_sha256 = None;
+    let mut signer = None;
     let mut schemes = Vec::new();
     let mut multiple_signers = false;
     if let Some(value) = v2 {
         let info = verify_v2(value, &digest)?;
-        signer_sha256 = Some(info.signer_sha256);
+        signer = Some((info.signer_sha256, info.signer_certificate));
         multiple_signers |= info.signers > 1;
         schemes.push("v2".to_owned());
     }
     if let Some(value) = v3 {
         let info = verify_v3(value, &digest)?;
-        signer_sha256 = Some(info.signer_sha256);
+        signer = Some((info.signer_sha256, info.signer_certificate));
         multiple_signers |= info.signers > 1;
         schemes.push("v3".to_owned());
     }
@@ -103,8 +104,10 @@ pub fn verify_apk_signature_bytes(bytes: &[u8]) -> Result<NativeSignature, Signa
             "APK has multiple signers".to_owned(),
         ));
     }
+    let (signer_sha256, signer_certificate) = signer.unwrap_or_default();
     Ok(NativeSignature {
-        signer_sha256: signer_sha256.unwrap_or_default(),
+        signer_sha256,
+        signer_certificate,
         schemes,
         has_multiple_signers: false,
     })
@@ -112,6 +115,7 @@ pub fn verify_apk_signature_bytes(bytes: &[u8]) -> Result<NativeSignature, Signa
 
 struct SignerInfo {
     signer_sha256: String,
+    signer_certificate: Vec<u8>,
     signers: usize,
 }
 
@@ -119,15 +123,15 @@ fn verify_v2(value: &[u8], digest: &ContentDigest) -> Result<SignerInfo, Signatu
     let mut outer = Reader::new(value);
     let signers_bytes = outer.length_prefixed()?;
     let mut signers = Reader::new(signers_bytes);
-    let mut signer_sha256 = None;
+    let mut signer = None;
     let mut count = 0usize;
     while !signers.is_empty() {
         let signer_bytes = signers.length_prefixed()?;
-        let mut signer = Reader::new(signer_bytes);
-        let signed_data = signer.length_prefixed()?;
-        let signatures = signer.length_prefixed()?;
-        let public_key = signer.length_prefixed()?;
-        signer_sha256 = Some(verify_signer(
+        let mut signer_reader = Reader::new(signer_bytes);
+        let signed_data = signer_reader.length_prefixed()?;
+        let signatures = signer_reader.length_prefixed()?;
+        let public_key = signer_reader.length_prefixed()?;
+        signer = Some(verify_signer(
             signed_data,
             signatures,
             public_key,
@@ -139,8 +143,10 @@ fn verify_v2(value: &[u8], digest: &ContentDigest) -> Result<SignerInfo, Signatu
     if count == 0 {
         return Err(SignatureError::Invalid("v2 has no signers".to_owned()));
     }
+    let (signer_sha256, signer_certificate) = signer.unwrap_or_default();
     Ok(SignerInfo {
-        signer_sha256: signer_sha256.unwrap_or_default(),
+        signer_sha256,
+        signer_certificate,
         signers: count,
     })
 }
@@ -149,17 +155,17 @@ fn verify_v3(value: &[u8], digest: &ContentDigest) -> Result<SignerInfo, Signatu
     let mut outer = Reader::new(value);
     let signers_bytes = outer.length_prefixed()?;
     let mut signers = Reader::new(signers_bytes);
-    let mut signer_sha256 = None;
+    let mut signer = None;
     let mut count = 0usize;
     while !signers.is_empty() {
         let signer_bytes = signers.length_prefixed()?;
-        let mut signer = Reader::new(signer_bytes);
-        let signed_data = signer.length_prefixed()?;
-        let _min_sdk = signer.u32()?;
-        let _max_sdk = signer.u32()?;
-        let signatures = signer.length_prefixed()?;
-        let public_key = signer.length_prefixed()?;
-        signer_sha256 = Some(verify_signer(
+        let mut signer_reader = Reader::new(signer_bytes);
+        let signed_data = signer_reader.length_prefixed()?;
+        let _min_sdk = signer_reader.u32()?;
+        let _max_sdk = signer_reader.u32()?;
+        let signatures = signer_reader.length_prefixed()?;
+        let public_key = signer_reader.length_prefixed()?;
+        signer = Some(verify_signer(
             signed_data,
             signatures,
             public_key,
@@ -171,8 +177,10 @@ fn verify_v3(value: &[u8], digest: &ContentDigest) -> Result<SignerInfo, Signatu
     if count == 0 {
         return Err(SignatureError::Invalid("v3 has no signers".to_owned()));
     }
+    let (signer_sha256, signer_certificate) = signer.unwrap_or_default();
     Ok(SignerInfo {
-        signer_sha256: signer_sha256.unwrap_or_default(),
+        signer_sha256,
+        signer_certificate,
         signers: count,
     })
 }
@@ -183,7 +191,7 @@ fn verify_signer(
     public_key: &[u8],
     digest: &ContentDigest,
     v3: bool,
-) -> Result<String, SignatureError> {
+) -> Result<(String, Vec<u8>), SignatureError> {
     let mut data = Reader::new(signed_data);
     let digests = data.length_prefixed()?;
     let certificates = data.length_prefixed()?;
@@ -231,7 +239,7 @@ fn verify_signer(
             "APK content digest mismatch".to_owned(),
         ));
     }
-    Ok(hex_sha256(first_certificate))
+    Ok((hex_sha256(first_certificate), first_certificate.to_vec()))
 }
 
 fn verify_signature(
