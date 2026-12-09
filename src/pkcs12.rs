@@ -401,3 +401,277 @@ fn pem(label: &str, der: &[u8]) -> String {
     out.push_str(&format!("-----END {label}-----\n"));
     out
 }
+
+/// One alias/key/certificate triple stored in a PKCS#12 file.
+pub struct Pkcs12Entry {
+    pub alias: String,
+    pub key_der: Vec<u8>,
+    pub cert_der: Vec<u8>,
+}
+
+/// Generate a self-signed RSA identity suitable for a repository signing key.
+pub fn generate_rsa_entry(
+    alias: &str,
+    distinguished_name: &str,
+    bits: usize,
+) -> Result<Pkcs12Entry, Pkcs12Error> {
+    use rsa_legacy::pkcs1v15::SigningKey;
+    use rsa_legacy::pkcs8::{EncodePrivateKey, EncodePublicKey};
+    use sha2::Sha256;
+    use std::str::FromStr;
+    use std::time::Duration;
+    use x509_cert::builder::{Builder, CertificateBuilder, Profile};
+    use x509_cert::der::Decode;
+    use x509_cert::name::Name;
+    use x509_cert::serial_number::SerialNumber;
+    use x509_cert::spki::SubjectPublicKeyInfoOwned;
+    use x509_cert::time::Validity;
+
+    let mut rng = rand::rngs::OsRng;
+    let key = rsa_legacy::RsaPrivateKey::new(&mut rng, bits)
+        .map_err(|error| Pkcs12Error::Invalid(format!("RSA key: {error}")))?;
+    let public = key.to_public_key();
+    let spki = public
+        .to_public_key_der()
+        .map_err(|error| Pkcs12Error::Invalid(format!("public key: {error}")))?;
+    let normalized: String = distinguished_name
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(",");
+    let subject = Name::from_str(&normalized)
+        .map_err(|error| Pkcs12Error::Invalid(format!("subject: {error}")))?;
+    let serial_bytes: [u8; 16] = rand::random();
+    let serial = SerialNumber::new(&serial_bytes)
+        .map_err(|error| Pkcs12Error::Invalid(format!("serial: {error}")))?;
+    let validity = Validity::from_now(Duration::from_secs(10_000 * 24 * 60 * 60))
+        .map_err(|error| Pkcs12Error::Invalid(format!("validity: {error}")))?;
+    let signer = SigningKey::<Sha256>::new_unprefixed(key.clone());
+    let certificate = CertificateBuilder::new(
+        Profile::Root,
+        serial,
+        validity,
+        subject,
+        SubjectPublicKeyInfoOwned::from_der(spki.as_bytes())
+            .map_err(|error| Pkcs12Error::Invalid(format!("spki: {error}")))?,
+        &signer,
+    )
+    .map_err(|error| Pkcs12Error::Invalid(format!("certificate: {error}")))?
+    .build::<rsa_legacy::pkcs1v15::Signature>()
+    .map_err(|error| Pkcs12Error::Invalid(format!("certificate signature: {error}")))?;
+    let key_der = key
+        .to_pkcs8_der()
+        .map_err(|error| Pkcs12Error::Invalid(format!("private key: {error}")))?
+        .as_bytes()
+        .to_vec();
+    Ok(Pkcs12Entry {
+        alias: alias.to_owned(),
+        key_der,
+        cert_der: certificate
+            .to_der()
+            .map_err(|error| Pkcs12Error::Invalid(format!("certificate DER: {error}")))?,
+    })
+}
+
+/// Load all key/certificate pairs, paired by their PKCS#12 friendly name.
+pub fn load_pkcs12_entries(bytes: &[u8], password: &str) -> Result<Vec<Pkcs12Entry>, Pkcs12Error> {
+    let bags = parse_pkcs12(bytes, password)?;
+    let mut entries = Vec::new();
+    for (index, (alias, key)) in bags.keys.iter().enumerate() {
+        let cert = bags
+            .certs
+            .iter()
+            .find(|(name, _)| name == alias)
+            .or_else(|| bags.certs.get(index))
+            .map(|(_, cert)| cert.clone())
+            .ok_or_else(|| Pkcs12Error::Invalid("no certificate bag".to_owned()))?;
+        entries.push(Pkcs12Entry {
+            alias: alias.clone().unwrap_or_default(),
+            key_der: key.clone(),
+            cert_der: cert,
+        });
+    }
+    Ok(entries)
+}
+
+/// Serialize the given identities into a PKCS#12 file (no MAC).
+pub fn create_pkcs12(entries: &[Pkcs12Entry], password: &str) -> Result<Vec<u8>, Pkcs12Error> {
+    use cms::content_info::ContentInfo;
+    use der::Encode;
+    use der::asn1::{Any, OctetString};
+    use pkcs12::cert_type::CertBag;
+    use pkcs12::pfx::{Pfx, Version};
+    use pkcs12::safe_bag::SafeBag;
+    use x509_cert::attr::{Attribute, Attributes};
+    let mut bags = Vec::new();
+    for entry in entries {
+        let encrypted = encrypt_private_key(&entry.key_der, password)?;
+        let mut attributes = Attributes::default();
+        let mut values: der::asn1::SetOfVec<Any> = der::asn1::SetOfVec::new();
+        values
+            .insert(
+                Any::from_der(
+                    &der::asn1::BmpString::from_utf8(&entry.alias)
+                        .map_err(|error| Pkcs12Error::Invalid(format!("alias: {error}")))?
+                        .to_der()
+                        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+                )
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+            )
+            .map_err(|error| Pkcs12Error::Invalid(format!("friendlyName: {error}")))?;
+        let friendly = Attribute {
+            oid: der::asn1::ObjectIdentifier::new_unwrap(FRIENDLY_NAME_OID),
+            values,
+        };
+        attributes
+            .insert(friendly)
+            .map_err(|error| Pkcs12Error::Invalid(format!("attributes: {error}")))?;
+        bags.push(SafeBag {
+            bag_id: pkcs12::PKCS_12_PKCS8_KEY_BAG_OID,
+            bag_value: encrypted,
+            bag_attributes: Some(attributes.clone()),
+        });
+        let cert_bag = CertBag {
+            cert_id: pkcs12::PKCS_12_X509_CERT_OID,
+            cert_value: OctetString::new(entry.cert_der.clone())
+                .map_err(|error| Pkcs12Error::Invalid(format!("certificate: {error}")))?,
+        };
+        let cert_der = cert_bag
+            .to_der()
+            .map_err(|error| Pkcs12Error::Invalid(format!("certificate bag: {error}")))?;
+        bags.push(SafeBag {
+            bag_id: pkcs12::PKCS_12_CERT_BAG_OID,
+            bag_value: cert_der,
+            bag_attributes: Some(attributes),
+        });
+    }
+    let safe_contents = sequence_tlv(
+        &bags
+            .iter()
+            .map(|bag| {
+                bag.to_der()
+                    .map_err(|error| Pkcs12Error::Invalid(format!("safe bag: {error}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let inner_bag = ContentInfo {
+        content_type: der::asn1::ObjectIdentifier::new_unwrap(DATA_OID),
+        content: Any::from_der(
+            &OctetString::new(safe_contents)
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?
+                .to_der()
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+        )
+        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+    };
+    let authenticated_safe = sequence_tlv(&[inner_bag
+        .to_der()
+        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?]);
+    let auth_safe = ContentInfo {
+        content_type: der::asn1::ObjectIdentifier::new_unwrap(DATA_OID),
+        content: Any::from_der(
+            &OctetString::new(authenticated_safe)
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?
+                .to_der()
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+        )
+        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+    };
+    let pfx = Pfx {
+        version: Version::V3,
+        auth_safe,
+        mac_data: None,
+    };
+    pfx.to_der()
+        .map_err(|error| Pkcs12Error::Invalid(format!("pfx: {error}")))
+}
+
+fn sequence_tlv(parts: &[Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = parts.iter().flat_map(|part| part.iter().copied()).collect();
+    let mut output = vec![0x30];
+    output.extend(der_length(body.len()));
+    output.extend(body);
+    output
+}
+
+fn der_length(length: usize) -> Vec<u8> {
+    if length < 0x80 {
+        return vec![length as u8];
+    }
+    let bytes: Vec<u8> = length
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|byte| *byte == 0)
+        .collect();
+    let mut output = vec![0x80 | bytes.len() as u8];
+    output.extend(bytes);
+    output
+}
+
+fn encrypt_private_key(key_der: &[u8], password: &str) -> Result<Vec<u8>, Pkcs12Error> {
+    use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    use der::Encode;
+    use der::asn1::{Any, OctetString};
+    use pkcs12::pbe_params::{EncryptedPrivateKeyInfo, Pbes2Params, Pbkdf2Params};
+    use x509_cert::spki::AlgorithmIdentifierOwned;
+
+    let salt: [u8; 16] = rand::random();
+    let iv: [u8; 16] = rand::random();
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, 10_000, &mut key);
+    let ciphertext = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
+        .map_err(|_| Pkcs12Error::Invalid("AES key".to_owned()))?
+        .encrypt_padded_vec_mut::<Pkcs7>(key_der);
+    let pbkdf2_params = Pbkdf2Params {
+        salt: OctetString::new(salt.to_vec())
+            .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+        iteration_count: 10_000,
+        key_length: Some(32),
+        prf: AlgorithmIdentifierOwned {
+            oid: der::asn1::ObjectIdentifier::new_unwrap(HMAC_SHA256_OID),
+            parameters: Some(Any::null()),
+        },
+    };
+    let pbes2 = Pbes2Params {
+        kdf: AlgorithmIdentifierOwned {
+            oid: der::asn1::ObjectIdentifier::new_unwrap(PBKDF2_OID),
+            parameters: Some(
+                Any::from_der(
+                    &pbkdf2_params
+                        .to_der()
+                        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+                )
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+            ),
+        },
+        encryption: AlgorithmIdentifierOwned {
+            oid: der::asn1::ObjectIdentifier::new_unwrap(AES256_CBC_OID),
+            parameters: Some(
+                Any::from_der(
+                    &OctetString::new(iv.to_vec())
+                        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?
+                        .to_der()
+                        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+                )
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+            ),
+        },
+    };
+    let info = EncryptedPrivateKeyInfo {
+        encryption_algorithm: AlgorithmIdentifierOwned {
+            oid: der::asn1::ObjectIdentifier::new_unwrap(PBES2_OID),
+            parameters: Some(
+                Any::from_der(
+                    &pbes2
+                        .to_der()
+                        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+                )
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+            ),
+        },
+        encrypted_data: OctetString::new(ciphertext)
+            .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+    };
+    info.to_der()
+        .map_err(|error| Pkcs12Error::Invalid(format!("encrypted key: {error}")))
+}

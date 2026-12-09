@@ -167,3 +167,66 @@ fn pkcs12_selects_the_entry_requested_by_alias() {
 
     assert!(apksigner_rs::pkcs12::load_pkcs12_entry(&bytes, password, "missing").is_err());
 }
+
+#[test]
+fn generated_pkcs12_roundtrips_and_signs_a_jar() {
+    let (Some(keytool), Some(jarsigner)) =
+        (env("APKSIGNER_RS_KEYTOOL"), env("APKSIGNER_RS_JARSIGNER"))
+    else {
+        eprintln!("skipping: keytool or jarsigner env is not set");
+        return;
+    };
+    let password = "generated-test";
+    let entry = apksigner_rs::pkcs12::generate_rsa_entry(
+        "generated",
+        "CN=Generated Test, O=F-Droid, C=ES",
+        2048,
+    )
+    .unwrap();
+    let bytes = apksigner_rs::pkcs12::create_pkcs12(&[entry], password).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p12 = dir.path().join("generated.p12");
+    std::fs::write(&p12, &bytes).unwrap();
+
+    let loaded = apksigner_rs::pkcs12::load_pkcs12_entry(&bytes, password, "generated").unwrap();
+    let jar = dir.path().join("generated.jar");
+    sign_jar_v1(
+        "entry.json",
+        br#"{"timestamp":1}"#,
+        &loaded.key_pem(),
+        &loaded.cert_pem(),
+        "generated",
+        &jar,
+    )
+    .unwrap();
+    let output = std::process::Command::new(&jarsigner)
+        .args(["-verify"])
+        .arg(&jar)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = std::process::Command::new(&keytool)
+        .args([
+            "-list",
+            "-keystore",
+            p12.to_str().unwrap(),
+            "-storepass",
+            password,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "keytool rejected the generated PKCS#12: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("generated"), "{stdout}");
+}

@@ -30,7 +30,9 @@ dependencies = [
  "p521",
  "pbkdf2",
  "pkcs12",
+ "rand",
  "rsa 0.10.0",
+ "rsa 0.9.10",
  "sha1",
  "sha2 0.10.9",
  "tempfile",
@@ -879,6 +881,7 @@ version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
+ "libc",
  "rand_chacha",
  "rand_core 0.6.4",
 ]
@@ -932,6 +935,7 @@ dependencies = [
  "pkcs1 0.7.5",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "signature 2.2.0",
  "spki 0.7.3",
  "subtle",
