@@ -64,26 +64,68 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn load_pkcs12(bytes: &[u8], password: &str) -> Result<Pkcs12Identity, Pkcs12Error> {
+    let bags = parse_pkcs12(bytes, password)?;
+    select_identity(&bags, None)
+}
+
+/// Loads the key/certificate pair whose PKCS#12 friendly name matches `alias`.
+pub fn load_pkcs12_entry(
+    bytes: &[u8],
+    password: &str,
+    alias: &str,
+) -> Result<Pkcs12Identity, Pkcs12Error> {
+    let bags = parse_pkcs12(bytes, password)?;
+    select_identity(&bags, Some(alias))
+}
+
+fn parse_pkcs12(bytes: &[u8], password: &str) -> Result<ParsedBags, Pkcs12Error> {
     let pfx = pkcs12::pfx::Pfx::from_der(bytes)
         .map_err(|error| Pkcs12Error::Invalid(format!("pfx: {error}")))?;
-    let (key, cert) = parse_authenticated_safe(&pfx.auth_safe, password)?;
-    let key = key.ok_or_else(|| Pkcs12Error::Invalid("no private key bag".to_owned()))?;
-    let cert = cert.ok_or_else(|| Pkcs12Error::Invalid("no certificate bag".to_owned()))?;
+    parse_authenticated_safe(&pfx.auth_safe, password)
+}
+
+#[derive(Default)]
+struct ParsedBags {
+    keys: Vec<(Option<String>, Vec<u8>)>,
+    certs: Vec<(Option<String>, Vec<u8>)>,
+}
+
+fn select_identity(bags: &ParsedBags, alias: Option<&str>) -> Result<Pkcs12Identity, Pkcs12Error> {
+    let matches = |name: &Option<String>| match alias {
+        None => true,
+        Some(alias) => name
+            .as_deref()
+            .is_some_and(|name| name == alias || name.eq_ignore_ascii_case(alias)),
+    };
+    let (key_alias, key) = bags
+        .keys
+        .iter()
+        .find(|(name, _)| matches(name))
+        .ok_or_else(|| match alias {
+            Some(alias) => Pkcs12Error::Invalid(format!("no private key for alias {alias}")),
+            None => Pkcs12Error::Invalid("no private key bag".to_owned()),
+        })?;
+    let cert = bags
+        .certs
+        .iter()
+        .find(|(name, _)| match (name, key_alias, alias) {
+            (Some(name), Some(key_alias), _) => name == key_alias,
+            _ => matches(name),
+        })
+        .or_else(|| bags.certs.first())
+        .map(|(_, cert)| cert.clone())
+        .ok_or_else(|| Pkcs12Error::Invalid("no certificate bag".to_owned()))?;
     Ok(Pkcs12Identity {
-        key_der: key,
+        key_der: key.clone(),
         cert_der: cert,
     })
 }
 
-type KeyAndCert = (Option<Vec<u8>>, Option<Vec<u8>>);
-
 fn parse_authenticated_safe(
     content: &ContentInfo,
     password: &str,
-) -> Result<KeyAndCert, Pkcs12Error> {
-    let mut key = None;
-    let mut certificate = None;
-    let _ = password;
+) -> Result<ParsedBags, Pkcs12Error> {
+    let mut bags_out = ParsedBags::default();
     let (tag, body, _) = read_tlv(content.content.value(), 0)?;
     if tag != 0x30 {
         return Err(Pkcs12Error::Invalid(
@@ -135,28 +177,51 @@ fn parse_authenticated_safe(
         match content {
             ContentData::Bags(bags) => {
                 for bag in bags {
+                    let friendly = friendly_name(&bag);
                     if bag.bag_id == PKCS_12_PKCS8_KEY_BAG_OID {
                         let (_, inner, _) = read_tlv(&bag.bag_value, 0)?;
                         let encrypted = EncryptedPrivateKeyInfo::from_der(inner)
                             .map_err(|error| Pkcs12Error::Invalid(format!("key bag: {error}")))?;
-                        key = Some(decrypt(
-                            &encrypted.encryption_algorithm,
-                            encrypted.encrypted_data.as_bytes(),
-                            password,
-                        )?);
+                        bags_out.keys.push((
+                            friendly,
+                            decrypt(
+                                &encrypted.encryption_algorithm,
+                                encrypted.encrypted_data.as_bytes(),
+                                password,
+                            )?,
+                        ));
                     } else if bag.bag_id == PKCS_12_CERT_BAG_OID {
                         let (_, inner, _) = read_tlv(&bag.bag_value, 0)?;
                         let cert_bag = CertBag::from_der(inner)
                             .map_err(|error| Pkcs12Error::Invalid(format!("cert bag: {error}")))?;
-                        if certificate.is_none() {
-                            certificate = Some(cert_bag.cert_value.as_bytes().to_vec());
-                        }
+                        bags_out
+                            .certs
+                            .push((friendly, cert_bag.cert_value.as_bytes().to_vec()));
                     }
                 }
             }
         }
     }
-    Ok((key, certificate))
+    if bags_out.keys.is_empty() {
+        return Err(Pkcs12Error::Invalid("no private key bag".to_owned()));
+    }
+    Ok(bags_out)
+}
+
+const FRIENDLY_NAME_OID: &str = "1.2.840.113549.1.9.20";
+
+fn friendly_name(bag: &SafeBag) -> Option<String> {
+    let attributes = bag.bag_attributes.as_ref()?;
+    for attribute in attributes.iter() {
+        if attribute.oid.to_string() != FRIENDLY_NAME_OID {
+            continue;
+        }
+        let value = attribute.values.iter().next()?;
+        if let Ok(name) = value.decode_as::<der::asn1::BmpString>() {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 enum ContentData {

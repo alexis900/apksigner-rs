@@ -96,3 +96,74 @@ fn pkcs12_identity_signs_jar_in_rust() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn pkcs12_selects_the_entry_requested_by_alias() {
+    let (Some(keytool), Some(jarsigner)) =
+        (env("APKSIGNER_RS_KEYTOOL"), env("APKSIGNER_RS_JARSIGNER"))
+    else {
+        eprintln!("skipping: keytool or jarsigner env is not set");
+        return;
+    };
+    let password = "multi-alias-test";
+    let dir = tempfile::tempdir().unwrap();
+    let p12 = dir.path().join("multi.p12");
+    for alias in ["alpha", "beta"] {
+        let status = std::process::Command::new(&keytool)
+            .args([
+                "-genkeypair",
+                "-keystore",
+                p12.to_str().unwrap(),
+                "-storetype",
+                "PKCS12",
+                "-alias",
+                alias,
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "1000",
+                "-dname",
+                &format!("CN={alias}"),
+                "-storepass",
+                password,
+                "-keypass",
+                password,
+                "-noprompt",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "keytool could not create alias {alias}");
+    }
+    let bytes = std::fs::read(&p12).unwrap();
+    let alpha = apksigner_rs::pkcs12::load_pkcs12_entry(&bytes, password, "alpha").unwrap();
+    let beta = apksigner_rs::pkcs12::load_pkcs12_entry(&bytes, password, "beta").unwrap();
+    assert_ne!(alpha.cert_der, beta.cert_der);
+
+    for (alias, identity) in [("alpha", &alpha), ("beta", &beta)] {
+        let jar = dir.path().join(format!("{alias}.jar"));
+        sign_jar_v1(
+            "entry.json",
+            br#"{"timestamp":1}"#,
+            &identity.key_pem(),
+            &identity.cert_pem(),
+            alias,
+            &jar,
+        )
+        .unwrap();
+        let output = std::process::Command::new(&jarsigner)
+            .args(["-verify"])
+            .arg(&jar)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "alias {alias} did not produce a valid signature: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    assert!(apksigner_rs::pkcs12::load_pkcs12_entry(&bytes, password, "missing").is_err());
+}
