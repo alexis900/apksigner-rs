@@ -1,12 +1,19 @@
 //! PKCS#11/HSM signing through `cryptoki`.
+//!
+//! Supports RSA keys (`CKM_SHA256_RSA_PKCS`) and ECDSA P-256 keys
+//! (`CKM_ECDSA` over a SHA-256 digest). The private key never leaves the token.
 
 use base64::Engine;
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
+use cryptoki::error::{Error as Pkcs11Error, RvError};
 use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{Attribute, ObjectClass};
 use cryptoki::session::{Session, UserType};
 use cryptoki::types::AuthPin;
+use der::{Decode, Encode};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+use x509_cert::Certificate;
 
 use crate::jar::{JarKey, JarSignError};
 
@@ -18,10 +25,18 @@ pub enum HsmError {
     Configuration(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HsmAlgorithm {
+    Rsa,
+    EcdsaP256,
+}
+
 pub struct HsmSigner {
     session: Session,
     key: cryptoki::object::ObjectHandle,
     cert_der: Vec<u8>,
+    public_key_der: Vec<u8>,
+    algorithm: HsmAlgorithm,
 }
 
 impl HsmSigner {
@@ -32,10 +47,14 @@ impl HsmSigner {
         key_label: &str,
         cert_pem: &str,
     ) -> Result<Self, HsmError> {
+        let cert_der = pem_der(cert_pem)?;
+        let (algorithm, public_key_der) = algorithm_from_certificate(&cert_der)?;
         let pkcs11 = Pkcs11::new(module).map_err(|error| HsmError::Pkcs11(error.to_string()))?;
-        pkcs11
-            .initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
-            .map_err(|error| HsmError::Pkcs11(error.to_string()))?;
+        match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+            Ok(()) => {}
+            Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
+            Err(error) => return Err(HsmError::Pkcs11(error.to_string())),
+        }
         let slots = pkcs11
             .get_slots_with_token()
             .map_err(|error| HsmError::Pkcs11(error.to_string()))?;
@@ -67,12 +86,41 @@ impl HsmSigner {
         Ok(Self {
             session,
             key,
-            cert_der: pem_der(cert_pem)?,
+            cert_der,
+            public_key_der,
+            algorithm,
         })
     }
 
     pub fn cert_pem(&self) -> String {
         pem("CERTIFICATE", &self.cert_der)
+    }
+
+    pub fn certificate_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub fn is_ecdsa(&self) -> bool {
+        self.algorithm == HsmAlgorithm::EcdsaP256
+    }
+
+    fn sign_digest(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
+        match self.algorithm {
+            HsmAlgorithm::Rsa => self
+                .session
+                .sign(&Mechanism::Sha256RsaPkcs, self.key, data)
+                .map_err(|error| JarSignError::Key(format!("HSM sign: {error}"))),
+            HsmAlgorithm::EcdsaP256 => {
+                let digest = Sha256::digest(data);
+                let raw = self
+                    .session
+                    .sign(&Mechanism::Ecdsa, self.key, &digest)
+                    .map_err(|error| JarSignError::Key(format!("HSM sign: {error}")))?;
+                let signature = p256::ecdsa::Signature::from_slice(&raw)
+                    .map_err(|error| JarSignError::Key(error.to_string()))?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+        }
     }
 }
 
@@ -82,9 +130,71 @@ impl JarKey for HsmSigner {
     }
 
     fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
-        self.session
-            .sign(&Mechanism::Sha256RsaPkcs, self.key, data)
-            .map_err(|error| JarSignError::Key(format!("HSM sign: {error}")))
+        self.sign_digest(data)
+    }
+
+    fn signature_algorithm(&self) -> x509_cert::spki::AlgorithmIdentifierOwned {
+        match self.algorithm {
+            HsmAlgorithm::Rsa => crate::jar::rsa_sha256_alg(),
+            HsmAlgorithm::EcdsaP256 => crate::jar::ecdsa_sha256_alg(),
+        }
+    }
+
+    fn signature_block_extension(&self) -> &'static str {
+        match self.algorithm {
+            HsmAlgorithm::Rsa => "RSA",
+            HsmAlgorithm::EcdsaP256 => "EC",
+        }
+    }
+}
+
+impl crate::sign::ApkSigner for HsmSigner {
+    fn signature_algorithm(&self) -> u32 {
+        match self.algorithm {
+            HsmAlgorithm::Rsa => 0x0103,
+            HsmAlgorithm::EcdsaP256 => 0x0201,
+        }
+    }
+
+    fn public_key_der(&self) -> &[u8] {
+        &self.public_key_der
+    }
+
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, crate::sign::SignError> {
+        self.sign_digest(data)
+            .map_err(|error| crate::sign::SignError::Key(error.to_string()))
+    }
+}
+
+fn algorithm_from_certificate(cert_der: &[u8]) -> Result<(HsmAlgorithm, Vec<u8>), HsmError> {
+    let certificate = Certificate::from_der(cert_der)
+        .map_err(|error| HsmError::Configuration(format!("invalid certificate: {error}")))?;
+    let spki = &certificate.tbs_certificate.subject_public_key_info;
+    let public_key_der = spki
+        .to_der()
+        .map_err(|error| HsmError::Configuration(format!("invalid public key: {error}")))?;
+    let algorithm = spki.algorithm.oid.to_string();
+    match algorithm.as_str() {
+        "1.2.840.113549.1.1.1" => Ok((HsmAlgorithm::Rsa, public_key_der)),
+        "1.2.840.10045.2.1" => {
+            let parameters = spki
+                .algorithm
+                .parameters
+                .as_ref()
+                .ok_or_else(|| HsmError::Configuration("EC key has no curve".to_owned()))?;
+            let curve: der::oid::ObjectIdentifier = parameters
+                .decode_as()
+                .map_err(|error| HsmError::Configuration(format!("invalid EC curve: {error}")))?;
+            match curve.to_string().as_str() {
+                "1.2.840.10045.3.1.7" => Ok((HsmAlgorithm::EcdsaP256, public_key_der)),
+                other => Err(HsmError::Configuration(format!(
+                    "unsupported EC curve {other}; only P-256 is supported"
+                ))),
+            }
+        }
+        other => Err(HsmError::Configuration(format!(
+            "unsupported public key algorithm {other}"
+        ))),
     }
 }
 

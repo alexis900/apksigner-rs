@@ -1,4 +1,4 @@
-//! APK v2/v3 signing with RSA PKCS#1 v1.5 / SHA-256.
+//! APK v2/v3 signing with RSA PKCS#1 v1.5 or ECDSA P-256, SHA-256.
 //!
 //! The signer rewrites the ZIP without inherited v1 signature files, computes
 //! the content digest, builds v2 and v3 signers and inserts the APK Signing
@@ -18,6 +18,7 @@ use thiserror::Error;
 const V2_BLOCK_ID: u32 = 0x7109_871a;
 const V3_BLOCK_ID: u32 = 0xf053_68c0;
 const SIG_ALG_RSA_SHA256: u32 = 0x0103;
+const SIG_ALG_ECDSA_SHA256: u32 = 0x0201;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const MAGIC: &[u8; 16] = b"APK Sig Block 42";
 
@@ -31,6 +32,95 @@ pub enum SignError {
     Io(#[from] std::io::Error),
     #[error("ZIP error: {0}")]
     Zip(#[from] zip::result::ZipError),
+}
+
+/// Key used to sign the APK Signature Scheme v2/v3 blocks.
+///
+/// Implementations can be backed by a PEM key, a PKCS#11 HSM or any other
+/// source that exposes the SubjectPublicKeyInfo and can sign SHA-256 data.
+pub trait ApkSigner {
+    /// APK signature algorithm id (`0x0103` RSA, `0x0201` ECDSA P-256).
+    fn signature_algorithm(&self) -> u32;
+    /// DER-encoded SubjectPublicKeyInfo.
+    fn public_key_der(&self) -> &[u8];
+    /// Signs `data` with the algorithm's hash (SHA-256 for both supported ids).
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, SignError>;
+}
+
+pub struct RsaPemSigner {
+    signing: SigningKey<Sha256>,
+    public_key: Vec<u8>,
+}
+
+impl RsaPemSigner {
+    pub fn from_pem(key_pem: &str) -> Result<Self, SignError> {
+        let key = PrivateKey::from_pkcs8_pem(key_pem)
+            .map_err(|error| SignError::Key(error.to_string()))?;
+        let public_key = key
+            .to_public_key()
+            .to_public_key_der()
+            .map_err(|error| SignError::Key(error.to_string()))?
+            .as_bytes()
+            .to_vec();
+        Ok(Self {
+            signing: SigningKey::<Sha256>::new(key),
+            public_key,
+        })
+    }
+}
+
+impl ApkSigner for RsaPemSigner {
+    fn signature_algorithm(&self) -> u32 {
+        SIG_ALG_RSA_SHA256
+    }
+
+    fn public_key_der(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, SignError> {
+        Ok(self.signing.sign(data).to_vec())
+    }
+}
+
+pub struct EcdsaPemSigner {
+    signing: p256::ecdsa::SigningKey,
+    public_key: Vec<u8>,
+}
+
+impl EcdsaPemSigner {
+    pub fn from_pem(key_pem: &str) -> Result<Self, SignError> {
+        use p256::pkcs8::DecodePrivateKey;
+        let signing = p256::ecdsa::SigningKey::from_pkcs8_pem(key_pem)
+            .map_err(|error| SignError::Key(error.to_string()))?;
+        let public_key =
+            <p256::ecdsa::VerifyingKey as p256::pkcs8::EncodePublicKey>::to_public_key_der(
+                signing.verifying_key(),
+            )
+            .map_err(|error| SignError::Key(error.to_string()))?
+            .as_bytes()
+            .to_vec();
+        Ok(Self {
+            signing,
+            public_key,
+        })
+    }
+}
+
+impl ApkSigner for EcdsaPemSigner {
+    fn signature_algorithm(&self) -> u32 {
+        SIG_ALG_ECDSA_SHA256
+    }
+
+    fn public_key_der(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, SignError> {
+        use p256::ecdsa::signature::Signer as _;
+        let signature: p256::ecdsa::Signature = self.signing.sign(data);
+        Ok(signature.to_der().as_bytes().to_vec())
+    }
 }
 
 /// Signs an APK with APK Signature Scheme v2 and v3, replacing v1 signatures.
@@ -68,6 +158,19 @@ pub fn sign_apk_v1_v2_v3(
     result
 }
 
+/// Signs an APK with v2/v3 using an arbitrary [`ApkSigner`].
+///
+/// `cert_der` is the signer certificate that matches the signer's public key.
+pub fn sign_apk_v2_v3_with_signer(
+    input: &Path,
+    output: &Path,
+    signer: &dyn ApkSigner,
+    cert_der: &[u8],
+    min_sdk: u32,
+) -> Result<(), SignError> {
+    sign_apk_internal_with_signer(input, output, signer, cert_der, min_sdk, true)
+}
+
 fn sign_apk_internal(
     input: &Path,
     output: &Path,
@@ -76,15 +179,19 @@ fn sign_apk_internal(
     min_sdk: u32,
     strip_v1: bool,
 ) -> Result<(), SignError> {
-    let key =
-        PrivateKey::from_pkcs8_pem(key_pem).map_err(|error| SignError::Key(error.to_string()))?;
+    let signer = RsaPemSigner::from_pem(key_pem)?;
     let cert = pem_der(cert_pem, "CERTIFICATE")?;
-    let public_key = key
-        .to_public_key()
-        .to_public_key_der()
-        .map_err(|error| SignError::Key(error.to_string()))?
-        .as_bytes()
-        .to_vec();
+    sign_apk_internal_with_signer(input, output, &signer, &cert, min_sdk, strip_v1)
+}
+
+fn sign_apk_internal_with_signer(
+    input: &Path,
+    output: &Path,
+    signer: &dyn ApkSigner,
+    cert: &[u8],
+    min_sdk: u32,
+    strip_v1: bool,
+) -> Result<(), SignError> {
     let input_bytes = std::fs::read(input)?;
     let unsigned = if strip_v1 {
         strip_v1_signatures(&input_bytes)?
@@ -99,9 +206,8 @@ fn sign_apk_internal(
     signed_eocd[16..20].copy_from_slice(&(cd_offset as u32).to_le_bytes());
     let digest = chunked_digest(&[entries, central_directory, &signed_eocd]);
 
-    let signing = SigningKey::<Sha256>::new(key);
-    let v2 = v2_value(&signing, &cert, &public_key, &digest)?;
-    let v3 = v3_value(&signing, &cert, &public_key, &digest, min_sdk)?;
+    let v2 = v2_value(signer, cert, &digest)?;
+    let v3 = v3_value(signer, cert, &digest, min_sdk)?;
     let pairs = [pair(V2_BLOCK_ID, &v2), pair(V3_BLOCK_ID, &v3)].concat();
     let block = signing_block(&pairs);
 
@@ -159,33 +265,29 @@ fn zip_offsets(bytes: &[u8]) -> Result<(usize, usize), SignError> {
     Err(SignError::Invalid("EOCD not found".to_owned()))
 }
 
-fn v2_value(
-    signing: &SigningKey<Sha256>,
-    cert: &[u8],
-    public_key: &[u8],
-    digest: &[u8],
-) -> Result<Vec<u8>, SignError> {
-    let signed_data = signed_data(cert, digest, None)?;
+fn v2_value(signer: &dyn ApkSigner, cert: &[u8], digest: &[u8]) -> Result<Vec<u8>, SignError> {
+    let algorithm = signer.signature_algorithm();
+    let signed_data = signed_data(cert, digest, algorithm, None)?;
     Ok(signers_value(signer_value(
-        signing,
+        signer,
         &signed_data,
-        public_key,
+        algorithm,
         None,
     )?))
 }
 
 fn v3_value(
-    signing: &SigningKey<Sha256>,
+    signer: &dyn ApkSigner,
     cert: &[u8],
-    public_key: &[u8],
     digest: &[u8],
     min_sdk: u32,
 ) -> Result<Vec<u8>, SignError> {
-    let signed_data = signed_data(cert, digest, Some((min_sdk, i32::MAX as u32)))?;
+    let algorithm = signer.signature_algorithm();
+    let signed_data = signed_data(cert, digest, algorithm, Some((min_sdk, i32::MAX as u32)))?;
     Ok(signers_value(signer_value(
-        signing,
+        signer,
         &signed_data,
-        public_key,
+        algorithm,
         Some((min_sdk, i32::MAX as u32)),
     )?))
 }
@@ -197,10 +299,15 @@ fn signers_value(signer: Vec<u8>) -> Vec<u8> {
     value
 }
 
-fn signed_data(cert: &[u8], digest: &[u8], sdk: Option<(u32, u32)>) -> Result<Vec<u8>, SignError> {
+fn signed_data(
+    cert: &[u8],
+    digest: &[u8],
+    algorithm: u32,
+    sdk: Option<(u32, u32)>,
+) -> Result<Vec<u8>, SignError> {
     let mut digests = Vec::new();
     let mut item = Vec::new();
-    item.extend_from_slice(&SIG_ALG_RSA_SHA256.to_le_bytes());
+    item.extend_from_slice(&algorithm.to_le_bytes());
     item.extend_from_slice(&(digest.len() as u32).to_le_bytes());
     item.extend_from_slice(digest);
     digests.extend_from_slice(&(item.len() as u32).to_le_bytes());
@@ -224,16 +331,16 @@ fn signed_data(cert: &[u8], digest: &[u8], sdk: Option<(u32, u32)>) -> Result<Ve
 }
 
 fn signer_value(
-    signing: &SigningKey<Sha256>,
+    signer: &dyn ApkSigner,
     signed_data: &[u8],
-    public_key: &[u8],
+    algorithm: u32,
     sdk: Option<(u32, u32)>,
 ) -> Result<Vec<u8>, SignError> {
-    let signature = signing.sign(signed_data);
-    let signature = signature.to_vec();
+    let signature = signer.sign(signed_data)?;
+    let public_key = signer.public_key_der();
     let mut signatures = Vec::new();
     let mut item = Vec::new();
-    item.extend_from_slice(&SIG_ALG_RSA_SHA256.to_le_bytes());
+    item.extend_from_slice(&algorithm.to_le_bytes());
     item.extend_from_slice(&(signature.len() as u32).to_le_bytes());
     item.extend_from_slice(&signature);
     signatures.extend_from_slice(&(item.len() as u32).to_le_bytes());

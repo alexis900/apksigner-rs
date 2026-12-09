@@ -38,17 +38,24 @@ fn oid(value: &str) -> ObjectIdentifier {
     ObjectIdentifier::new_unwrap(value)
 }
 
-fn sha256_alg() -> AlgorithmIdentifierOwned {
+pub(crate) fn sha256_alg() -> AlgorithmIdentifierOwned {
     AlgorithmIdentifierOwned {
         oid: oid("2.16.840.1.101.3.4.2.1"),
         parameters: Some(Any::null()),
     }
 }
 
-fn rsa_sha256_alg() -> AlgorithmIdentifierOwned {
+pub(crate) fn rsa_sha256_alg() -> AlgorithmIdentifierOwned {
     AlgorithmIdentifierOwned {
         oid: oid("1.2.840.113549.1.1.11"),
         parameters: Some(Any::null()),
+    }
+}
+
+pub(crate) fn ecdsa_sha256_alg() -> AlgorithmIdentifierOwned {
+    AlgorithmIdentifierOwned {
+        oid: oid("1.2.840.10045.4.3.2"),
+        parameters: None,
     }
 }
 
@@ -106,6 +113,12 @@ pub fn sign_apk_v1(
 pub trait JarKey {
     fn cert_der(&self) -> &[u8];
     fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError>;
+    fn signature_algorithm(&self) -> AlgorithmIdentifierOwned {
+        rsa_sha256_alg()
+    }
+    fn signature_block_extension(&self) -> &'static str {
+        "RSA"
+    }
 }
 
 struct PemKey {
@@ -197,7 +210,7 @@ pub fn sign_entries_v1_with_key(
     sf.push_str(&sf_sections);
 
     let signature = key.sign_sha256(sf.as_bytes())?;
-    let pkcs7 = pkcs7(sf.as_bytes(), &cert, signature)?;
+    let pkcs7 = pkcs7(sf.as_bytes(), &cert, signature, key.signature_algorithm())?;
 
     let file = std::fs::File::create(out)?;
     let mut zip = zip::ZipWriter::new(file);
@@ -209,7 +222,14 @@ pub fn sign_entries_v1_with_key(
             format!("META-INF/{}.SF", alias.to_uppercase()),
             sf.into_bytes(),
         ),
-        (format!("META-INF/{}.RSA", alias.to_uppercase()), pkcs7),
+        (
+            format!(
+                "META-INF/{}.{}",
+                alias.to_uppercase(),
+                key.signature_block_extension()
+            ),
+            pkcs7,
+        ),
     ] {
         zip.start_file(name, options)?;
         zip.write_all(&bytes)?;
@@ -247,7 +267,12 @@ fn attribute(name: &str, value: &str) -> String {
     out
 }
 
-fn pkcs7(content: &[u8], cert: &Certificate, signature: Vec<u8>) -> Result<Vec<u8>, JarSignError> {
+fn pkcs7(
+    content: &[u8],
+    cert: &Certificate,
+    signature: Vec<u8>,
+    signature_algorithm: AlgorithmIdentifierOwned,
+) -> Result<Vec<u8>, JarSignError> {
     let signer = SignerInfo {
         version: CmsVersion::V1,
         sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
@@ -256,7 +281,7 @@ fn pkcs7(content: &[u8], cert: &Certificate, signature: Vec<u8>) -> Result<Vec<u
         }),
         digest_alg: sha256_alg(),
         signed_attrs: None,
-        signature_algorithm: rsa_sha256_alg(),
+        signature_algorithm,
         signature: SignatureValue::new(signature.clone())
             .map_err(|error| JarSignError::Cms(error.to_string()))?,
         unsigned_attrs: None,
