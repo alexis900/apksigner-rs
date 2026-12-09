@@ -270,3 +270,46 @@ fn generated_v4_signature_verifies_with_apksigner() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn verifies_a_v1_only_apk_signature() {
+    let (Some(apk), Some(apksigner), Some(p12)) = (
+        env("APKSIGNER_RS_TEST_APK"),
+        env("APKSIGNER_RS_APKSIGNER"),
+        env("APKSIGNER_RS_TEST_P12"),
+    ) else {
+        eprintln!("skipping: APK, apksigner or PKCS#12 env is not set");
+        return;
+    };
+    let password = env("APKSIGNER_RS_TEST_P12_PASS").unwrap_or_default();
+    let alias = env("APKSIGNER_RS_TEST_KEY_ALIAS").unwrap_or_default();
+    let dir = tempfile::tempdir().unwrap();
+    let output_apk = dir.path().join("v1-only.apk");
+    let status = std::process::Command::new(apksigner)
+        .args([
+            "sign",
+            "--v1-signing-enabled",
+            "true",
+            "--v2-signing-enabled",
+            "false",
+            "--v3-signing-enabled",
+            "false",
+            "--v4-signing-enabled",
+            "false",
+            "--ks",
+            &p12,
+            "--ks-pass",
+            &format!("pass:{password}"),
+            "--ks-key-alias",
+            &alias,
+            "--out",
+            output_apk.to_str().unwrap(),
+        ])
+        .arg(&apk)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let signature = apksigner_rs::verify_apk_signature(&output_apk).unwrap();
+    assert_eq!(signature.schemes, vec!["v1".to_owned()]);
+    assert_eq!(signature.signer_sha256.len(), 64);
+}

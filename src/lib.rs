@@ -44,6 +44,7 @@ pub struct NativeSignature {
     pub has_multiple_signers: bool,
 }
 
+pub mod v1;
 pub mod v4;
 
 pub fn verify_apk_signature(path: &Path) -> Result<NativeSignature, SignatureError> {
@@ -61,9 +62,7 @@ pub fn verify_apk_signature_bytes(bytes: &[u8]) -> Result<NativeSignature, Signa
         ));
     }
     if cd_offset < 32 || &bytes[cd_offset - 16..cd_offset] != APK_SIG_BLOCK_MAGIC {
-        return Err(SignatureError::Invalid(
-            "APK Signing Block magic not found".to_owned(),
-        ));
+        return v1::verify_apk_v1_bytes(bytes);
     }
     let block_size = u64_at(bytes, cd_offset - 24)? as usize;
     if block_size < 24 || block_size > cd_offset - 8 {
@@ -81,9 +80,7 @@ pub fn verify_apk_signature_bytes(bytes: &[u8]) -> Result<NativeSignature, Signa
     let v2 = find_pair(pairs, V2_BLOCK_ID)?;
     let v3 = find_pair(pairs, V3_BLOCK_ID)?;
     if v2.is_none() && v3.is_none() {
-        return Err(SignatureError::Invalid(
-            "APK is not signed with v2 or v3".to_owned(),
-        ));
+        return v1::verify_apk_v1_bytes(bytes);
     }
 
     let digest = content_digest(bytes, block_start, cd_offset, eocd)?;
