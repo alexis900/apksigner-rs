@@ -39,9 +39,12 @@ pub enum SignatureError {
 pub struct NativeSignature {
     pub signer_sha256: String,
     pub signer_certificate: Vec<u8>,
+    pub content_digest_sha256: Vec<u8>,
     pub schemes: Vec<String>,
     pub has_multiple_signers: bool,
 }
+
+pub mod v4;
 
 pub fn verify_apk_signature(path: &Path) -> Result<NativeSignature, SignatureError> {
     let bytes = std::fs::read(path)?;
@@ -108,6 +111,7 @@ pub fn verify_apk_signature_bytes(bytes: &[u8]) -> Result<NativeSignature, Signa
     Ok(NativeSignature {
         signer_sha256,
         signer_certificate,
+        content_digest_sha256: digest.sha256,
         schemes,
         has_multiple_signers: false,
     })

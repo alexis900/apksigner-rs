@@ -234,3 +234,39 @@ fn generated_pkcs12_roundtrips_and_signs_a_jar() {
     assert!(stdout.contains("generated"), "{stdout}");
     assert!(stdout.contains("second"), "{stdout}");
 }
+
+#[test]
+fn generated_v4_signature_verifies_with_apksigner() {
+    let (Some(apk), Some(p12), Some(apksigner)) = (
+        env("APKSIGNER_RS_TEST_APK"),
+        env("APKSIGNER_RS_TEST_P12"),
+        env("APKSIGNER_RS_APKSIGNER"),
+    ) else {
+        eprintln!("skipping: APK, PKCS#12 or apksigner env is not set");
+        return;
+    };
+    let password = env("APKSIGNER_RS_TEST_P12_PASS").unwrap_or_default();
+    let identity =
+        apksigner_rs::pkcs12::load_pkcs12(&std::fs::read(p12).unwrap(), &password).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let idsig = dir.path().join("app.apk.idsig");
+    apksigner_rs::v4::sign_apk_v4(
+        std::path::Path::new(&apk),
+        &idsig,
+        &identity.key_pem(),
+        &identity.cert_pem(),
+    )
+    .unwrap();
+    let output = std::process::Command::new(apksigner)
+        .args(["verify", "--v4-signature-file"])
+        .arg(&idsig)
+        .arg(&apk)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "apksigner rejected the generated v4 signature: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
