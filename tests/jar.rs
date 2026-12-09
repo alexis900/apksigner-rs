@@ -177,13 +177,16 @@ fn generated_pkcs12_roundtrips_and_signs_a_jar() {
         return;
     };
     let password = "generated-test";
-    let entry = apksigner_rs::pkcs12::generate_rsa_entry(
+    let first = apksigner_rs::pkcs12::generate_rsa_entry(
         "generated",
         "CN=Generated Test, O=F-Droid, C=ES",
         2048,
     )
     .unwrap();
-    let bytes = apksigner_rs::pkcs12::create_pkcs12(&[entry], password).unwrap();
+    let second =
+        apksigner_rs::pkcs12::generate_rsa_entry("second", "CN=Second Test, O=F-Droid, C=ES", 2048)
+            .unwrap();
+    let bytes = apksigner_rs::pkcs12::create_pkcs12(&[first, second], password).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let p12 = dir.path().join("generated.p12");
     std::fs::write(&p12, &bytes).unwrap();
@@ -229,4 +232,5 @@ fn generated_pkcs12_roundtrips_and_signs_a_jar() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("generated"), "{stdout}");
+    assert!(stdout.contains("second"), "{stdout}");
 }

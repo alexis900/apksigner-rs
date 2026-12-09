@@ -209,6 +209,7 @@ fn parse_authenticated_safe(
 }
 
 const FRIENDLY_NAME_OID: &str = "1.2.840.113549.1.9.20";
+const LOCAL_KEY_ID_OID: &str = "1.2.840.113549.1.9.21";
 
 fn friendly_name(bag: &SafeBag) -> Option<String> {
     let attributes = bag.bag_attributes.as_ref()?;
@@ -526,6 +527,25 @@ pub fn create_pkcs12(entries: &[Pkcs12Entry], password: &str) -> Result<Vec<u8>,
         attributes
             .insert(friendly)
             .map_err(|error| Pkcs12Error::Invalid(format!("attributes: {error}")))?;
+        let local_id: [u8; 16] = rand::random();
+        let mut local_values: der::asn1::SetOfVec<Any> = der::asn1::SetOfVec::new();
+        local_values
+            .insert(
+                Any::from_der(
+                    &OctetString::new(local_id.to_vec())
+                        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?
+                        .to_der()
+                        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+                )
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+            )
+            .map_err(|error| Pkcs12Error::Invalid(format!("localKeyId: {error}")))?;
+        attributes
+            .insert(Attribute {
+                oid: der::asn1::ObjectIdentifier::new_unwrap(LOCAL_KEY_ID_OID),
+                values: local_values,
+            })
+            .map_err(|error| Pkcs12Error::Invalid(format!("attributes: {error}")))?;
         bags.push(SafeBag {
             bag_id: pkcs12::PKCS_12_PKCS8_KEY_BAG_OID,
             bag_value: encrypted,
@@ -567,6 +587,33 @@ pub fn create_pkcs12(entries: &[Pkcs12Entry], password: &str) -> Result<Vec<u8>,
     let authenticated_safe = sequence_tlv(&[inner_bag
         .to_der()
         .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?]);
+    let mac_salt: [u8; 16] = rand::random();
+    let mac_key = pkcs12::kdf::derive_key_utf8::<Sha256>(
+        password,
+        &mac_salt,
+        pkcs12::kdf::Pkcs12KeyType::Mac,
+        10_000,
+        32,
+    )
+    .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?;
+    use hmac::{Hmac, Mac};
+    let mut hmac = Hmac::<Sha256>::new_from_slice(&mac_key)
+        .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?;
+    hmac.update(&authenticated_safe);
+    let mac_digest = hmac.finalize().into_bytes().to_vec();
+    let mac_data = pkcs12::mac_data::MacData {
+        mac: pkcs12::digest_info::DigestInfo {
+            algorithm: x509_cert::spki::AlgorithmIdentifierOwned {
+                oid: der::asn1::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
+                parameters: Some(Any::null()),
+            },
+            digest: OctetString::new(mac_digest)
+                .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+        },
+        mac_salt: OctetString::new(mac_salt.to_vec())
+            .map_err(|error| Pkcs12Error::Invalid(error.to_string()))?,
+        iterations: 10_000,
+    };
     let auth_safe = ContentInfo {
         content_type: der::asn1::ObjectIdentifier::new_unwrap(DATA_OID),
         content: Any::from_der(
@@ -580,7 +627,7 @@ pub fn create_pkcs12(entries: &[Pkcs12Entry], password: &str) -> Result<Vec<u8>,
     let pfx = Pfx {
         version: Version::V3,
         auth_safe,
-        mac_data: None,
+        mac_data: Some(mac_data),
     };
     pfx.to_der()
         .map_err(|error| Pkcs12Error::Invalid(format!("pfx: {error}")))
