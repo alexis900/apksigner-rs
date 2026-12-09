@@ -11,7 +11,7 @@ use base64::Engine;
 use rsa::PrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
-use rsa::sha2::{Digest, Sha256};
+use rsa::sha2::{Digest, Sha256, Sha512};
 use rsa::signature::{SignatureEncoding, Signer};
 use thiserror::Error;
 
@@ -19,6 +19,7 @@ const V2_BLOCK_ID: u32 = 0x7109_871a;
 const V3_BLOCK_ID: u32 = 0xf053_68c0;
 const SIG_ALG_RSA_SHA256: u32 = 0x0103;
 const SIG_ALG_ECDSA_SHA256: u32 = 0x0201;
+const SIG_ALG_ECDSA_SHA512: u32 = 0x0202;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const MAGIC: &[u8; 16] = b"APK Sig Block 42";
 
@@ -83,43 +84,92 @@ impl ApkSigner for RsaPemSigner {
     }
 }
 
-pub struct EcdsaPemSigner {
-    signing: p256::ecdsa::SigningKey,
-    public_key: Vec<u8>,
+pub enum EcdsaPemSigner {
+    P256(p256::ecdsa::SigningKey, Vec<u8>),
+    P384(p384::ecdsa::SigningKey, Vec<u8>),
+    P521(p521::ecdsa::SigningKey, Vec<u8>),
 }
 
 impl EcdsaPemSigner {
     pub fn from_pem(key_pem: &str) -> Result<Self, SignError> {
-        use p256::pkcs8::DecodePrivateKey;
-        let signing = p256::ecdsa::SigningKey::from_pkcs8_pem(key_pem)
+        if let Ok(signing) =
+            <p256::ecdsa::SigningKey as p256::pkcs8::DecodePrivateKey>::from_pkcs8_pem(key_pem)
+        {
+            let public_key =
+                <p256::ecdsa::VerifyingKey as p256::pkcs8::EncodePublicKey>::to_public_key_der(
+                    signing.verifying_key(),
+                )
+                .map_err(|error| SignError::Key(error.to_string()))?
+                .as_bytes()
+                .to_vec();
+            return Ok(Self::P256(signing, public_key));
+        }
+        if let Ok(signing) =
+            <p384::ecdsa::SigningKey as p384::pkcs8::DecodePrivateKey>::from_pkcs8_pem(key_pem)
+        {
+            let public_key =
+                <p384::ecdsa::VerifyingKey as p384::pkcs8::EncodePublicKey>::to_public_key_der(
+                    signing.verifying_key(),
+                )
+                .map_err(|error| SignError::Key(error.to_string()))?
+                .as_bytes()
+                .to_vec();
+            return Ok(Self::P384(signing, public_key));
+        }
+        let secret = <p521::SecretKey as p521::pkcs8::DecodePrivateKey>::from_pkcs8_pem(key_pem)
             .map_err(|error| SignError::Key(error.to_string()))?;
+        let public = p521::PublicKey::from_secret_scalar(&secret.to_nonzero_scalar());
         let public_key =
-            <p256::ecdsa::VerifyingKey as p256::pkcs8::EncodePublicKey>::to_public_key_der(
-                signing.verifying_key(),
-            )
-            .map_err(|error| SignError::Key(error.to_string()))?
-            .as_bytes()
-            .to_vec();
-        Ok(Self {
-            signing,
-            public_key,
-        })
+            <p521::PublicKey as p521::pkcs8::EncodePublicKey>::to_public_key_der(&public)
+                .map_err(|error| SignError::Key(error.to_string()))?
+                .as_bytes()
+                .to_vec();
+        let signing = p521::ecdsa::SigningKey::from_slice(&secret.to_bytes())
+            .map_err(|error| SignError::Key(error.to_string()))?;
+        Ok(Self::P521(signing, public_key))
     }
 }
 
 impl ApkSigner for EcdsaPemSigner {
     fn signature_algorithm(&self) -> u32 {
-        SIG_ALG_ECDSA_SHA256
+        match self {
+            Self::P256(..) => SIG_ALG_ECDSA_SHA256,
+            Self::P384(..) | Self::P521(..) => SIG_ALG_ECDSA_SHA512,
+        }
     }
 
     fn public_key_der(&self) -> &[u8] {
-        &self.public_key
+        match self {
+            Self::P256(_, public_key) | Self::P384(_, public_key) | Self::P521(_, public_key) => {
+                public_key
+            }
+        }
     }
 
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, SignError> {
-        use p256::ecdsa::signature::Signer as _;
-        let signature: p256::ecdsa::Signature = self.signing.sign(data);
-        Ok(signature.to_der().as_bytes().to_vec())
+        match self {
+            Self::P256(signing, _) => {
+                use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+                let signature: p256::ecdsa::Signature = signing
+                    .sign_prehash(&Sha256::digest(data))
+                    .map_err(|error| SignError::Key(error.to_string()))?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+            Self::P384(signing, _) => {
+                use p384::ecdsa::signature::hazmat::PrehashSigner as _;
+                let signature: p384::ecdsa::Signature = signing
+                    .sign_prehash(&Sha512::digest(data))
+                    .map_err(|error| SignError::Key(error.to_string()))?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+            Self::P521(signing, _) => {
+                use p521::ecdsa::signature::hazmat::PrehashSigner as _;
+                let signature: p521::ecdsa::Signature = signing
+                    .sign_prehash(&Sha512::digest(data))
+                    .map_err(|error| SignError::Key(error.to_string()))?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+        }
     }
 }
 
@@ -204,7 +254,12 @@ fn sign_apk_internal_with_signer(
     let central_directory = &unsigned[cd_offset..eocd_offset];
     let mut signed_eocd = unsigned[eocd_offset..].to_vec();
     signed_eocd[16..20].copy_from_slice(&(cd_offset as u32).to_le_bytes());
-    let digest = chunked_digest(&[entries, central_directory, &signed_eocd]);
+    let sections = [entries, central_directory, signed_eocd.as_slice()];
+    let digest = if signer.signature_algorithm() == SIG_ALG_ECDSA_SHA512 {
+        chunked_digest::<Sha512>(&sections)
+    } else {
+        chunked_digest::<Sha256>(&sections)
+    };
 
     let v2 = v2_value(signer, cert, &digest)?;
     let v3 = v3_value(signer, cert, &digest, min_sdk)?;
@@ -382,19 +437,19 @@ fn signing_block(pairs: &[u8]) -> Vec<u8> {
     out
 }
 
-fn chunked_digest(sections: &[&[u8]]) -> Vec<u8> {
+fn chunked_digest<D: Digest + Default>(sections: &[&[u8]]) -> Vec<u8> {
     let chunks: Vec<Vec<u8>> = sections
         .iter()
         .flat_map(|section| section.chunks(CHUNK_SIZE))
         .map(|chunk| {
-            let mut hasher = Sha256::new();
+            let mut hasher = D::default();
             hasher.update([0xa5]);
             hasher.update((chunk.len() as u32).to_le_bytes());
             hasher.update(chunk);
             hasher.finalize().to_vec()
         })
         .collect();
-    let mut digest = Sha256::new();
+    let mut digest = D::default();
     digest.update([0x5a]);
     digest.update((chunks.len() as u32).to_le_bytes());
     for chunk in chunks {

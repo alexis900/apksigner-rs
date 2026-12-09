@@ -107,3 +107,35 @@ fn signs_apk_and_jar_with_ecdsa_hsm() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn signs_apk_with_p384_and_p521_hsm() {
+    let _guard = HSM.lock().unwrap();
+    let (Some(module), Some(token), Some(pin), Some(apk)) = (
+        env("APKSIGNER_RS_SOFTHSM_MODULE"),
+        env("APKSIGNER_RS_SOFTHSM_TOKEN"),
+        env("APKSIGNER_RS_SOFTHSM_PIN"),
+        env("APKSIGNER_RS_TEST_APK"),
+    ) else {
+        eprintln!("skipping: SoftHSM or APK environment is not set");
+        return;
+    };
+    for (key_env, cert_env, label) in [
+        (
+            "APKSIGNER_RS_SOFTHSM_P384_KEY",
+            "APKSIGNER_RS_SOFTHSM_P384_CERT",
+            "P-384",
+        ),
+        (
+            "APKSIGNER_RS_SOFTHSM_P521_KEY",
+            "APKSIGNER_RS_SOFTHSM_P521_CERT",
+            "P-521",
+        ),
+    ] {
+        let (Some(key), Some(cert)) = (env(key_env), env(cert_env)) else {
+            eprintln!("skipping: {label} environment is not set");
+            continue;
+        };
+        sign_and_verify(&module, &token, &pin, &key, &cert, &apk);
+    }
+}

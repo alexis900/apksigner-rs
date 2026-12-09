@@ -318,6 +318,16 @@ fn verify_ecdsa(
             .verify_prehash(&prehash, &signature)
             .map_err(|error| SignatureError::Invalid(error.to_string()));
     }
+    if let Ok(spki) = <x509_cert::spki::SubjectPublicKeyInfoOwned as Decode>::from_der(public_key)
+        && let Some(bytes) = spki.subject_public_key.as_bytes()
+        && let Ok(key) = p521::ecdsa::VerifyingKey::from_sec1_bytes(bytes)
+    {
+        let signature = p521::ecdsa::Signature::from_der(signature)
+            .map_err(|error| SignatureError::Invalid(error.to_string()))?;
+        return key
+            .verify_prehash(&prehash, &signature)
+            .map_err(|error| SignatureError::Invalid(error.to_string()));
+    }
     Err(SignatureError::Invalid(
         "unsupported ECDSA public key".to_owned(),
     ))

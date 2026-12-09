@@ -29,6 +29,8 @@ pub enum HsmError {
 enum HsmAlgorithm {
     Rsa,
     EcdsaP256,
+    EcdsaP384,
+    EcdsaP521,
 }
 
 pub struct HsmSigner {
@@ -101,25 +103,44 @@ impl HsmSigner {
     }
 
     pub fn is_ecdsa(&self) -> bool {
-        self.algorithm == HsmAlgorithm::EcdsaP256
+        self.algorithm != HsmAlgorithm::Rsa
     }
 
-    fn sign_digest(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
+    fn sign_rsa(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
+        self.session
+            .sign(&Mechanism::Sha256RsaPkcs, self.key, data)
+            .map_err(|error| JarSignError::Key(format!("HSM sign: {error}")))
+    }
+
+    fn sign_ecdsa_digest(&self, digest: &[u8]) -> Result<Vec<u8>, JarSignError> {
+        let raw = self
+            .session
+            .sign(&Mechanism::Ecdsa, self.key, digest)
+            .map_err(|error| JarSignError::Key(format!("HSM sign: {error}")))?;
         match self.algorithm {
-            HsmAlgorithm::Rsa => self
-                .session
-                .sign(&Mechanism::Sha256RsaPkcs, self.key, data)
-                .map_err(|error| JarSignError::Key(format!("HSM sign: {error}"))),
             HsmAlgorithm::EcdsaP256 => {
-                let digest = Sha256::digest(data);
-                let raw = self
-                    .session
-                    .sign(&Mechanism::Ecdsa, self.key, &digest)
-                    .map_err(|error| JarSignError::Key(format!("HSM sign: {error}")))?;
                 let signature = p256::ecdsa::Signature::from_slice(&raw)
                     .map_err(|error| JarSignError::Key(error.to_string()))?;
                 Ok(signature.to_der().as_bytes().to_vec())
             }
+            HsmAlgorithm::EcdsaP384 => {
+                let signature = p384::ecdsa::Signature::from_slice(&raw)
+                    .map_err(|error| JarSignError::Key(error.to_string()))?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+            HsmAlgorithm::EcdsaP521 => {
+                let signature = p521::ecdsa::Signature::from_slice(&raw)
+                    .map_err(|error| JarSignError::Key(error.to_string()))?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+            HsmAlgorithm::Rsa => Err(JarSignError::Key("not an ECDSA key".to_owned())),
+        }
+    }
+
+    fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
+        match self.algorithm {
+            HsmAlgorithm::Rsa => self.sign_rsa(data),
+            _ => self.sign_ecdsa_digest(&Sha256::digest(data)),
         }
     }
 }
@@ -130,20 +151,20 @@ impl JarKey for HsmSigner {
     }
 
     fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
-        self.sign_digest(data)
+        HsmSigner::sign_sha256(self, data)
     }
 
     fn signature_algorithm(&self) -> x509_cert::spki::AlgorithmIdentifierOwned {
         match self.algorithm {
             HsmAlgorithm::Rsa => crate::jar::rsa_sha256_alg(),
-            HsmAlgorithm::EcdsaP256 => crate::jar::ecdsa_sha256_alg(),
+            _ => crate::jar::ecdsa_sha256_alg(),
         }
     }
 
     fn signature_block_extension(&self) -> &'static str {
         match self.algorithm {
             HsmAlgorithm::Rsa => "RSA",
-            HsmAlgorithm::EcdsaP256 => "EC",
+            _ => "EC",
         }
     }
 }
@@ -153,6 +174,7 @@ impl crate::sign::ApkSigner for HsmSigner {
         match self.algorithm {
             HsmAlgorithm::Rsa => 0x0103,
             HsmAlgorithm::EcdsaP256 => 0x0201,
+            HsmAlgorithm::EcdsaP384 | HsmAlgorithm::EcdsaP521 => 0x0202,
         }
     }
 
@@ -161,8 +183,16 @@ impl crate::sign::ApkSigner for HsmSigner {
     }
 
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, crate::sign::SignError> {
-        self.sign_digest(data)
-            .map_err(|error| crate::sign::SignError::Key(error.to_string()))
+        let result = match self.algorithm {
+            HsmAlgorithm::Rsa => self.sign_rsa(data),
+            HsmAlgorithm::EcdsaP256 => self.sign_ecdsa_digest(&Sha256::digest(data)),
+            HsmAlgorithm::EcdsaP384 => {
+                let digest = sha2::Sha512::digest(data);
+                self.sign_ecdsa_digest(&digest[..48])
+            }
+            HsmAlgorithm::EcdsaP521 => self.sign_ecdsa_digest(&sha2::Sha512::digest(data)),
+        };
+        result.map_err(|error| crate::sign::SignError::Key(error.to_string()))
     }
 }
 
@@ -187,8 +217,10 @@ fn algorithm_from_certificate(cert_der: &[u8]) -> Result<(HsmAlgorithm, Vec<u8>)
                 .map_err(|error| HsmError::Configuration(format!("invalid EC curve: {error}")))?;
             match curve.to_string().as_str() {
                 "1.2.840.10045.3.1.7" => Ok((HsmAlgorithm::EcdsaP256, public_key_der)),
+                "1.3.132.0.34" => Ok((HsmAlgorithm::EcdsaP384, public_key_der)),
+                "1.3.132.0.35" => Ok((HsmAlgorithm::EcdsaP521, public_key_der)),
                 other => Err(HsmError::Configuration(format!(
-                    "unsupported EC curve {other}; only P-256 is supported"
+                    "unsupported EC curve {other}; supported: P-256, P-384, P-521"
                 ))),
             }
         }
