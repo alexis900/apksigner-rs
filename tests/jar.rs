@@ -313,3 +313,71 @@ fn verifies_a_v1_only_apk_signature() {
     assert_eq!(signature.schemes, vec!["v1".to_owned()]);
     assert_eq!(signature.signer_sha256.len(), 64);
 }
+
+#[test]
+fn jarsigner_compatible_jar_uses_sha1_and_truncates_the_base_name() {
+    let (Some(key), Some(cert), Some(jarsigner)) = (
+        env("APKSIGNER_RS_TEST_KEY"),
+        env("APKSIGNER_RS_TEST_CERT"),
+        env("APKSIGNER_RS_JARSIGNER"),
+    ) else {
+        eprintln!("skipping: key, cert or jarsigner env is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let jar = dir.path().join("signer-index.jar");
+    apksigner_rs::jar::sign_jar_v1_jarsigner(
+        "signer-index.json",
+        br#"{"io.example": {"signer": "00"}}"#,
+        &std::fs::read_to_string(key).unwrap(),
+        &std::fs::read_to_string(cert).unwrap(),
+        "neostore-m0",
+        &jar,
+    )
+    .unwrap();
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&jar).unwrap()).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .map(|index| {
+            archive
+                .by_index(index)
+                .unwrap()
+                .name()
+                .unwrap()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        names.contains(&"META-INF/NEOSTORE.SF".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"META-INF/NEOSTORE.RSA".to_owned()),
+        "{names:?}"
+    );
+    let mut manifest = String::new();
+    std::io::Read::read_to_string(
+        &mut archive.by_name("META-INF/MANIFEST.MF").unwrap(),
+        &mut manifest,
+    )
+    .unwrap();
+    assert!(manifest.contains("SHA-1-Digest: "), "{manifest}");
+    assert!(!manifest.contains("SHA-256-Digest: "), "{manifest}");
+
+    let signature = apksigner_rs::v1::verify_apk_v1(&jar).unwrap();
+    assert_eq!(signature.schemes, vec!["v1".to_owned()]);
+
+    // SHA-1 is disabled by recent JDKs for strict verification, exactly like
+    // the jarsigner-produced signer-index.jar upstream ships.
+    let output = std::process::Command::new(jarsigner)
+        .args(["-verify"])
+        .arg(&jar)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

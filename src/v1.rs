@@ -91,13 +91,13 @@ pub fn verify_apk_v1_bytes(bytes: &[u8]) -> Result<NativeSignature, SignatureErr
     let signed_bytes = if let Some(signed_attrs) = signer.signed_attrs.as_ref() {
         let mut message_digest = None;
         for attribute in signed_attrs.iter() {
-            if attribute.oid.to_string() == MESSAGE_DIGEST_OID {
-                if let Some(value) = attribute.values.iter().next() {
-                    message_digest = value
-                        .decode_as::<OctetString>()
-                        .ok()
-                        .map(|value| value.as_bytes().to_vec());
-                }
+            if attribute.oid.to_string() == MESSAGE_DIGEST_OID
+                && let Some(value) = attribute.values.iter().next()
+            {
+                message_digest = value
+                    .decode_as::<OctetString>()
+                    .ok()
+                    .map(|value| value.as_bytes().to_vec());
             }
         }
         let message_digest =
@@ -114,11 +114,11 @@ pub fn verify_apk_v1_bytes(bytes: &[u8]) -> Result<NativeSignature, SignatureErr
     rsa_verify(
         &certificate,
         &signed_bytes,
-        &signer.signature.as_bytes().to_vec(),
+        signer.signature.as_bytes(),
         &digest_oid,
     )?;
 
-    verify_manifest_digest(&manifest, &sf, &digest_oid)?;
+    verify_manifest_digest(&manifest, sf, &digest_oid)?;
     verify_manifest_entries(&manifest, &entries, &digest_oid)?;
 
     let cert_der = certificate

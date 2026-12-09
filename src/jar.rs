@@ -45,6 +45,20 @@ pub(crate) fn sha256_alg() -> AlgorithmIdentifierOwned {
     }
 }
 
+pub(crate) fn sha1_alg() -> AlgorithmIdentifierOwned {
+    AlgorithmIdentifierOwned {
+        oid: oid("1.3.14.3.2.26"),
+        parameters: Some(Any::null()),
+    }
+}
+
+pub(crate) fn rsa_sha1_alg() -> AlgorithmIdentifierOwned {
+    AlgorithmIdentifierOwned {
+        oid: oid("1.2.840.113549.1.1.5"),
+        parameters: Some(Any::null()),
+    }
+}
+
 pub(crate) fn rsa_sha256_alg() -> AlgorithmIdentifierOwned {
     AlgorithmIdentifierOwned {
         oid: oid("1.2.840.113549.1.1.11"),
@@ -57,10 +71,6 @@ pub(crate) fn ecdsa_sha256_alg() -> AlgorithmIdentifierOwned {
         oid: oid("1.2.840.10045.4.3.2"),
         parameters: None,
     }
-}
-
-fn digest_base64(bytes: &[u8]) -> String {
-    STANDARD.encode(Sha256::digest(bytes))
 }
 
 /// Signs a single-entry JAR (`entry.jar`) with RSA PKCS#1 v1.5 / SHA-256.
@@ -113,8 +123,16 @@ pub fn sign_apk_v1(
 pub trait JarKey {
     fn cert_der(&self) -> &[u8];
     fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError>;
+    fn sign_sha1(&self, _data: &[u8]) -> Result<Vec<u8>, JarSignError> {
+        Err(JarSignError::Key(
+            "SHA-1 signing is not supported by this key".to_owned(),
+        ))
+    }
     fn signature_algorithm(&self) -> AlgorithmIdentifierOwned {
         rsa_sha256_alg()
+    }
+    fn signature_algorithm_sha1(&self) -> AlgorithmIdentifierOwned {
+        rsa_sha1_alg()
     }
     fn signature_block_extension(&self) -> &'static str {
         "RSA"
@@ -133,6 +151,12 @@ impl JarKey for PemKey {
 
     fn sign_sha256(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
         Ok(SigningKey::<Sha256>::new(self.key.clone())
+            .sign(data)
+            .to_vec())
+    }
+
+    fn sign_sha1(&self, data: &[u8]) -> Result<Vec<u8>, JarSignError> {
+        Ok(SigningKey::<sha1_11::Sha1>::new(self.key.clone())
             .sign(data)
             .to_vec())
     }
@@ -166,15 +190,73 @@ pub fn sign_jar_v1_with_key(
     )
 }
 
+/// Digest algorithm for JAR signature files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JarDigest {
+    Sha1,
+    Sha256,
+}
+
+impl JarDigest {
+    fn attribute(self) -> &'static str {
+        match self {
+            JarDigest::Sha1 => "SHA-1",
+            JarDigest::Sha256 => "SHA-256",
+        }
+    }
+
+    fn base64(self, data: &[u8]) -> String {
+        match self {
+            JarDigest::Sha1 => STANDARD.encode(sha1_11::Sha1::digest(data)),
+            JarDigest::Sha256 => STANDARD.encode(Sha256::digest(data)),
+        }
+    }
+}
+
 pub fn sign_entries_v1_with_key(
     entries: &[(String, Vec<u8>)],
     key: &dyn JarKey,
     alias: &str,
     out: &Path,
 ) -> Result<(), JarSignError> {
+    sign_entries_v1_with_key_digest(entries, key, alias, JarDigest::Sha256, false, out)
+}
+
+/// Signs a single-entry JAR the way `jarsigner -digestalg SHA1` does: SHA-1
+/// digests and a signature file base name truncated to eight characters.
+pub fn sign_jar_v1_jarsigner(
+    entry_name: &str,
+    entry_bytes: &[u8],
+    key_pem: &str,
+    cert_pem: &str,
+    alias: &str,
+    out: &Path,
+) -> Result<(), JarSignError> {
+    let key = PrivateKey::from_pkcs8_pem(key_pem)
+        .map_err(|error| JarSignError::Key(error.to_string()))?;
+    let cert_der = pem_der(cert_pem, "CERTIFICATE")?;
+    sign_entries_v1_with_key_digest(
+        &[(entry_name.to_owned(), entry_bytes.to_vec())],
+        &PemKey { key, cert_der },
+        alias,
+        JarDigest::Sha1,
+        true,
+        out,
+    )
+}
+
+fn sign_entries_v1_with_key_digest(
+    entries: &[(String, Vec<u8>)],
+    key: &dyn JarKey,
+    alias: &str,
+    digest: JarDigest,
+    jarsigner_names: bool,
+    out: &Path,
+) -> Result<(), JarSignError> {
     let cert = Certificate::from_der(key.cert_der())
         .map_err(|error| JarSignError::Key(error.to_string()))?;
 
+    let digest_attribute = format!("{}-Digest", digest.attribute());
     let mut main_attributes = attribute("Manifest-Version", "1.0");
     main_attributes.push_str(&attribute("Created-By", "apksigner-rs"));
     main_attributes.push('\r');
@@ -185,49 +267,62 @@ pub fn sign_entries_v1_with_key(
         let section = format!(
             "{}{}\r\n",
             attribute("Name", name),
-            attribute("SHA-256-Digest", &digest_base64(data))
+            attribute(&digest_attribute, &digest.base64(data))
         );
         manifest.push_str(&section);
         sf_sections.push_str(&attribute("Name", name));
         sf_sections.push_str(&attribute(
-            "SHA-256-Digest",
-            &digest_base64(section.as_bytes()),
+            &digest_attribute,
+            &digest.base64(section.as_bytes()),
         ));
         sf_sections.push_str("\r\n");
     }
     let mut sf = attribute("Signature-Version", "1.0");
     sf.push_str(&attribute("Created-By", "apksigner-rs"));
     sf.push_str(&attribute(
-        "SHA-256-Digest-Manifest",
-        &digest_base64(manifest.as_bytes()),
+        &format!("{}-Digest-Manifest", digest.attribute()),
+        &digest.base64(manifest.as_bytes()),
     ));
     sf.push_str(&attribute(
-        "SHA-256-Digest-Manifest-Main-Attributes",
-        &digest_base64(main_attributes.as_bytes()),
+        &format!("{}-Digest-Manifest-Main-Attributes", digest.attribute()),
+        &digest.base64(main_attributes.as_bytes()),
     ));
     sf.push('\r');
     sf.push('\n');
     sf.push_str(&sf_sections);
 
-    let signature = key.sign_sha256(sf.as_bytes())?;
-    let pkcs7 = pkcs7(sf.as_bytes(), &cert, signature, key.signature_algorithm())?;
+    let (signature, algorithm) = match digest {
+        JarDigest::Sha1 => (
+            key.sign_sha1(sf.as_bytes())?,
+            key.signature_algorithm_sha1(),
+        ),
+        JarDigest::Sha256 => (key.sign_sha256(sf.as_bytes())?, key.signature_algorithm()),
+    };
+    let pkcs7 = pkcs7(
+        sf.as_bytes(),
+        &cert,
+        signature,
+        algorithm,
+        match digest {
+            JarDigest::Sha1 => sha1_alg(),
+            JarDigest::Sha256 => sha256_alg(),
+        },
+    )?;
 
+    let base_name: String = if jarsigner_names {
+        alias.to_uppercase().chars().take(8).collect()
+    } else {
+        alias.to_uppercase()
+    };
     let file = std::fs::File::create(out)?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     for (name, bytes) in [
         ("META-INF/MANIFEST.MF".to_owned(), manifest.into_bytes()),
+        (format!("META-INF/{base_name}.SF"), sf.into_bytes()),
         (
-            format!("META-INF/{}.SF", alias.to_uppercase()),
-            sf.into_bytes(),
-        ),
-        (
-            format!(
-                "META-INF/{}.{}",
-                alias.to_uppercase(),
-                key.signature_block_extension()
-            ),
+            format!("META-INF/{base_name}.{}", key.signature_block_extension()),
             pkcs7,
         ),
     ] {
@@ -272,6 +367,7 @@ fn pkcs7(
     cert: &Certificate,
     signature: Vec<u8>,
     signature_algorithm: AlgorithmIdentifierOwned,
+    digest_algorithm: AlgorithmIdentifierOwned,
 ) -> Result<Vec<u8>, JarSignError> {
     let signer = SignerInfo {
         version: CmsVersion::V1,
@@ -279,7 +375,7 @@ fn pkcs7(
             issuer: cert.tbs_certificate.issuer.clone(),
             serial_number: cert.tbs_certificate.serial_number.clone(),
         }),
-        digest_alg: sha256_alg(),
+        digest_alg: digest_algorithm.clone(),
         signed_attrs: None,
         signature_algorithm,
         signature: SignatureValue::new(signature.clone())
@@ -288,7 +384,7 @@ fn pkcs7(
     };
     let signed_data = SignedData {
         version: CmsVersion::V1,
-        digest_algorithms: DigestAlgorithmIdentifiers::try_from(vec![sha256_alg()])
+        digest_algorithms: DigestAlgorithmIdentifiers::try_from(vec![digest_algorithm])
             .map_err(|error| JarSignError::Cms(error.to_string()))?,
         encap_content_info: EncapsulatedContentInfo {
             econtent_type: oid("1.2.840.113549.1.7.1"),
